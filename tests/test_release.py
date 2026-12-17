@@ -28,6 +28,25 @@ SPEC.loader.exec_module(build_release)
 
 
 class ReleaseArchiveTests(unittest.TestCase):
+    @unittest.skipUnless(os.name == "nt", "requires native Windows ownership and ACLs")
+    def test_extraction_modes_use_stable_user_acl(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            parent = build_release.fs.open_directory_path(Path(temporary))
+            try:
+                for mode in (0o644, 0o755):
+                    name = f"artifact-{mode:o}.py"
+                    build_release.write_file_at(parent, name, b"print('artifact')\n", mode)
+                    fd = build_release.fs.open(name, os.O_RDONLY, dir_fd=parent)
+                    try:
+                        # TokenUser ownership + protected SYSTEM/user ACL;
+                        # neither a logon SID nor Administrators is sufficient.
+                        self.assertTrue(build_release.fs.is_private(fd))
+                        self.assertEqual(os.read(fd, 100), b"print('artifact')\n")
+                    finally:
+                        os.close(fd)
+            finally:
+                os.close(parent)
+
     def test_staging_collisions_preserve_preexisting_objects(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             base = Path(temporary)
@@ -316,7 +335,7 @@ class ReleaseArchiveTests(unittest.TestCase):
             self.assertGreater(result["file_count"], 20)
             with zipfile.ZipFile(archive_path) as archive:
                 plugin = json.loads(archive.read("longtask/.codex-plugin/plugin.json"))
-            self.assertEqual(plugin["version"], "4.6.2")
+            self.assertEqual(plugin["version"], "5.0.0")
 
     def test_detached_verify_and_extract_require_a_valid_trusted_digest(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:

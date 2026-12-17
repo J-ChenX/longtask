@@ -481,6 +481,125 @@ class LongtaskStateTests(unittest.TestCase):
         self.assertIn("stale task", rejected["error"])
         self.assertEqual(self.mutation(second, "checkpoint")["revision"], 1)
 
+    def test_managed_final_approval_finishes_without_another_command(self):
+        state = self.run_cli("init", "--managed", "--root", str(self.root), "--mode", "review", "--goal", "Review")
+        state = self.mutation(state, "transition", "--phase", "review", "--status", "awaiting_approval")
+        for kind in ("knowledge", "phase:review", "review"):
+            details = ["--details", self.review_details(state["artifact_digest"])] if kind == "review" else []
+            state = self.mutation(state, "evidence", "--kind", kind, "--summary", kind, "--result", "pass",
+                                  *details, actor="reviewer")
+        result = self.mutation(state, "approve", "--scope", "review", actor="integrator")
+        self.assertTrue(result["finished"])
+        self.assertEqual({p.name for p in (self.root / ".longtask").iterdir()}, {".state.lock"})
+
+    def test_managed_review_reports_only_missing_knowledge_before_completion(self):
+        state = self.run_cli("init", "--managed", "--root", str(self.root), "--mode", "review", "--goal", "Review")
+        state = self.mutation(state, "evidence", "--kind", "phase:review", "--summary", "phase exit", "--result", "pass")
+        state = self.mutation(state, "evidence", "--kind", "review", "--summary", "review", "--result", "pass",
+                              "--details", self.review_details(state["artifact_digest"]), actor="reviewer")
+        state = self.mutation(state, "approve", "--scope", "review", "--output", "summary", actor="integrator")
+        self.assertEqual(len(state["finish_pending"]), 1)
+        self.assertIn("kind=knowledge", state["finish_pending"][0])
+        doctor = self.run_cli("doctor", "--root", str(self.root))
+        self.assertEqual(doctor["next_operation"], {"command": "evidence", "kind": "knowledge"})
+        result = self.mutation(state, "evidence", "--kind", "knowledge", "--summary", "Existing docs match",
+                               "--result", "pass")
+        self.assertTrue(result["finished"])
+
+    def test_managed_committed_completion_recovers_before_adding_scope(self):
+        original = self.complete_review_checkpoint(knowledge=False)
+        state = self.mutation(original, "checkpoint", "--managed")
+        args = STATE.parser().parse_args(["evidence", "--root", str(self.root), "--expected-task-id", state["task_id"],
+                "--expected-revision", str(state["revision"]), "--kind", "knowledge", "--summary", "docs verified",
+                "--result", "pass"])
+        with mock.patch.object(STATE, "finish_managed", side_effect=OSError("power lost")), self.assertRaises(OSError):
+            STATE.cmd_evidence(args)
+        state = json.loads((self.root / ".longtask/state.json").read_bytes())
+        result = self.mutation(state, "package", "--data", json.dumps(self.package("unnecessary")))
+        self.assertTrue(result["finished"])
+        self.assertFalse(result["requested_mutation_applied"])
+
+    def test_managed_knowledge_arriving_last_retries_interrupted_cleanup(self):
+        state = self.complete_review_checkpoint(knowledge=False)
+        state = self.mutation(state, "checkpoint", "--managed")
+        self.assertIn("knowledge", state["finish_pending"][0])
+        args = STATE.parser().parse_args(["evidence", "--root", str(self.root), "--expected-task-id", state["task_id"],
+                        "--expected-revision", str(state["revision"]), "--kind", "knowledge", "--summary", "docs verified",
+                        "--result", "pass"])
+        with mock.patch.object(STATE.fs, "unlink", side_effect=OSError("interrupted")), self.assertRaisesRegex(
+            STATE.StateError, "cleanup incomplete"
+        ):
+            STATE.cmd_evidence(args)
+        result = self.mutation(dict(state, revision=state["revision"] + 1), "checkpoint")
+        self.assertTrue(result["finished"])
+
+    def test_retirement_is_explicit_unfinished_and_recoverable(self):
+        state = self.init()
+        package = self.package("live", status="active", base_revision=state["artifact_digest"])
+        state = self.mutation(state, "package", "--data", json.dumps(package))
+        self.assertIn("active", self.mutation(state, "retire", "--writers-stopped", ok=False)["error"])
+        package["status"] = "blocked"
+        state = self.mutation(state, "package", "--data", json.dumps(package))
+        self.assertIn("stale revision", self.mutation(dict(state, revision=0), "retire", "--writers-stopped", ok=False)["error"])
+        args = Namespace(root=str(self.root), expected_task_id=state["task_id"], expected_revision=state["revision"],
+                         actor="operator", writers_stopped=True)
+        with mock.patch.object(STATE.fs, "unlink", side_effect=OSError("interrupted")), self.assertRaisesRegex(
+            STATE.StateError, "retry retire"
+        ):
+            STATE.cmd_retire(args)
+        self.assertEqual(self.route()["entry"], "error")
+        self.assertIn("pending", self.mutation(state, "finish", ok=False)["error"])
+        result = self.mutation(state, "retire", "--writers-stopped")
+        self.assertTrue(result["retired"])
+        self.assertFalse(result["finished"])
+        self.assertEqual({p.name for p in (self.root / ".longtask").iterdir()}, {".state.lock"})
+
+    def test_managed_churn_preserves_real_blockers_and_bounds_package_history(self):
+        state = self.mutation(self.init(), "checkpoint", "--managed")
+        state = self.mutation(state, "blocker", "--action", "add", "--blocker-id", "bug", "--summary", "Output missing")
+        failed = self.package("producer", status="active", base_revision=state["artifact_digest"])
+        state = self.mutation(state, "package", "--data", json.dumps(failed))
+        consumer = self.package("consumer", dependencies=["producer"], base_revision=state["artifact_digest"])
+        state = self.mutation(state, "package", "--data", json.dumps(consumer))
+        state = self.mutation(state, "evidence", "--kind", "test", "--result", "fail", "--check-id", "test producer",
+                              "--summary", "missing output", "--package-id", "producer")
+        frame = json.loads(self.handoff_payload(intent="remediate", target_kind="work_package", target_ref="producer"))
+        frame["required_inputs"] = ["state:/work_packages/0/objective", "state:/validation_evidence/0/summary"]
+        state = self.mutation(state, "handoff", "--data", json.dumps(frame))
+        # Exercise actual CAS commits, manifests and journal compaction without 200 interpreter startups.
+        for n in range(100):
+            obsolete = self.package(f"old-{n}", status="active", base_revision=state["artifact_digest"])
+            for status in ("active", "superseded"):
+                obsolete["status"] = status
+                args = Namespace(root=str(self.root), expected_task_id=state["task_id"], expected_revision=state["revision"],
+                                 actor="historical-worker", data=json.dumps(obsolete))
+                state = STATE.cmd_package(args)
+        self.assertEqual([p["status"] for p in state["work_packages"]], ["failed", "blocked"])
+        self.assertEqual(len(state["lifecycle"]["retired_package_ids"]), 100)
+        self.assertIn("historical-worker", state["lifecycle"]["contributors"])
+        self.assertIn("retired package ID", self.mutation(state, "package", "--data", json.dumps(obsolete), ok=False)["error"])
+        journal = (self.root / ".longtask/events.jsonl").read_bytes().splitlines()
+        self.assertLess(len(journal), 67)
+        self.assertEqual(json.loads(journal[1])["event"], "history_compacted")
+        view = self.run_cli("context", "--root", str(self.root), "--view", "package", "--package-id", "consumer")
+        self.assertEqual(view["blockers"][0]["summary"], "Output missing")
+        self.assertEqual(view["package_contracts"][0]["dependency_status"], [{"id": "producer", "status": "failed"}])
+        self.assertIn("kind=blocker", self.mutation(state, "blocker", "--action", "resolve", "--blocker-id", "bug",
+                                                  ok=False)["error"])
+        (self.root / "producer.py").write_text("output = 42\n")
+        state = self.mutation(state, "package", "--data", json.dumps(failed))
+        state = self.mutation(state, "evidence", "--kind", "test", "--result", "pass", "--check-id", "test producer",
+                              "--summary", "output restored", "--package-id", "producer")
+        failed["status"] = "complete"
+        state = self.mutation(state, "package", "--data", json.dumps(failed))
+        state = self.mutation(state, "evidence", "--kind", "blocker:bug", "--result", "pass",
+                              "--summary", "Verified repaired output", actor="verifier")
+        state = self.mutation(state, "blocker", "--action", "resolve", "--blocker-id", "bug")
+        self.assertFalse(state["blockers"])
+        consumer.update(status="ready", base_revision=state["artifact_digest"])
+        state = self.mutation(state, "package", "--data", json.dumps(consumer))
+        self.assertEqual(state["work_packages"][1]["status"], "ready")
+
     def test_finish_requires_complete_state_and_knowledge_convergence(self) -> None:
         state = self.init()
         rejected = self.mutation(state, "finish", ok=False)
@@ -2057,7 +2176,7 @@ class LongtaskStateTests(unittest.TestCase):
         state = self.init("setup")
         path = self.root / ".longtask" / "state.json"
         major = STATE.SKILL_VERSION.split(".")[0]
-        for version in ("1.0.0", "2.0.0", "3.0.0", "5.0.0", f"{major}0.0.0", None, 4, [], {},
+        for version in ("1.0.0", "2.0.0", "3.0.0", "4.8.0", "6.0.0", f"{major}0.0.0", None, 4, [], {},
                         f"{major}.2", f"0{major}.2.0", f"{major}.02.0", f"{major}.2.00", f"v{major}.2.0",
                         f"{major}.2.0-rc.1", f"{major}.2.0+build", f"{major}.2.0\n", f"{major}.２.0"):
             with self.subTest(version=version):
@@ -2801,6 +2920,7 @@ class LongtaskStateTests(unittest.TestCase):
     def test_process_death_during_atomic_init_write_can_retry_without_archive(self) -> None:
         child = """
 import importlib.util, os, sys
+sys.path.insert(0, os.path.dirname(sys.argv[1]))
 spec = importlib.util.spec_from_file_location('runtime', sys.argv[1])
 runtime = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(runtime)

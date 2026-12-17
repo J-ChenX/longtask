@@ -1,7 +1,7 @@
 interface:
   display_name: "Longtask"
-  short_description: "在 Codex 中编排长任务、增强会话连续性并核验编码交付"
-  default_prompt: "使用 $longtask 编排这项需要恢复或独立验收包的编码任务，持续完成约定验收。"
+  short_description: "跨会话恢复编码任务，跟进用户决定、剩余验收与独立交付"
+  default_prompt: "用 $longtask 继续这项编码任务，核对最新要求和剩余验收，按需保存断点。"
 
 policy:
   allow_implicit_invocation: true

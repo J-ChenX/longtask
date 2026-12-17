@@ -43,7 +43,10 @@ CONTRACT_INPUTS = (
     "文档架构.md",
     "references/新项目设计.md",
     "scripts/longtask_state.py",
+    "scripts/task_contract.py",
     "scripts/longtask_hooks.py",
+    "scripts/compact_focus.py",
+    "tests/test_compact_focus.py",
     "scripts/precompact_handoff.py",
     "references/全局接续.md",
     "tests/test_precompact_handoff.py",
@@ -65,11 +68,14 @@ CONTRACT_INPUTS = (
     "scripts/run_forward_evals.py",
     "tests/test_forward_workflows.py",
     "tests/test_longtask_state.py",
+    "tests/test_task_contract.py",
     "evals/forward_cases.json",
 )
 DEFAULT_TIMEOUT_SECONDS = 300.0
 DEFAULT_SUITE = "tests.test_forward_workflows.ForwardWorkflowTests"
 TEST_SUITES = {
+    "tests.test_task_contract.TaskContractTests": ("test_task_contract.py", "TaskContractTests"),
+    "tests.test_compact_focus.CompactFocusTests": ("test_compact_focus.py", "CompactFocusTests"),
     "tests.test_session_permissions.SourceSnapshotTests": ("test_session_permissions.py", "SourceSnapshotTests"),
     "tests.test_codex_sessions.SessionsTests": ("test_codex_sessions.py", "SessionsTests"),
     "tests.test_precompact_handoff.HandoffTests": ("test_precompact_handoff.py", "HandoffTests"),

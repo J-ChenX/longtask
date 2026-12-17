@@ -66,6 +66,45 @@ class AcceptanceCoverageTests(unittest.TestCase):
         self.assertTrue(report['state_available'])
         self.assertFalse(report['trust']['grants_authorization'])
 
+    def single_item(self):
+        marker = "[acceptance:AC-1]"
+        item = dict(criteria=dict(source="docs/ARCHITECTURE.md#acceptance", checks=[marker]),
+                    risk="local", risk_level="low", rollback="undo edit", write_set=["app.py"],
+                    required_review_roles=["quality"])
+        state = self.run_cli("init", "--root", str(self.root), "--mode", "continue", "--managed",
+                             "--actor", "worker", "--goal", "Output", "--item", json.dumps(item))
+        return state, marker
+
+    def progress(self):
+        return self.run_cli("context", "--root", str(self.root), "--view", "progress")
+
+    def test_explicit_marker_consumes_the_single_item_proof(self):
+        self.architecture(rows=[("AC-1", "Output", "included", "-", "-")])
+        state, marker = self.single_item()
+        data = dict(binding=self.progress()["binding"], checks={marker: "measured application output"},
+                    execution="sample passed", knowledge="checked acceptance source")
+        self.mutation(state, "verify-item", "--data", json.dumps(data))
+        self.assertEqual(self.progress()["verified"][0]["check_id"], marker)
+        self.assertEqual(self.query()["acceptance"][0]["status"], "verified")
+
+    def test_single_item_batch_preserves_external_observations_without_refreshing_them(self):
+        self.runtime_contract(evidence="evidence:package:item:test:" + quote("[acceptance:AC-1]", safe=""))
+        state, marker = self.single_item()
+        environment = {"SERVICE": "healthy v7"}
+        state = self.mutation(state, "evidence", "--kind", "test", "--result", "pass",
+                              "--summary", "Output 42", "--package-id", "item", "--check-id", marker,
+                              "--details", json.dumps({"external_observations": environment}))
+        data = dict(binding=self.progress()["binding"], checks={marker: "Output 43"},
+                    execution="sample passed", knowledge="checked acceptance source")
+        self.mutation(state, "verify-item", "--data", json.dumps(data), ok=False)
+        self.assertTrue(self.query(observations=environment)["all_included_verified"])
+        data["checks"][marker] = "Output 42"
+        reviewed = self.mutation(state, "verify-item", "--data", json.dumps(data))
+        self.assertEqual(reviewed["work_packages"][0]["evidence"], state["work_packages"][0]["evidence"])
+        self.assertTrue(self.query(observations=environment)["all_included_verified"])
+        self.assertFalse(self.query()["all_included_verified"])
+        self.assertFalse(self.query(observations={"SERVICE": "healthy v8"})["all_included_verified"])
+
     def test_nonvalidation_pass_cannot_verify_goal_mapping_or_runtime(self):
         self.architecture(rows=[('AC-1', 'Outcome', 'included', '-', '-')])
         state = self.init()

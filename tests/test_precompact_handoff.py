@@ -225,9 +225,15 @@ class HandoffTests(unittest.TestCase):
         self.assertEqual(self.host.calls, [])
 
     def test_early_warning_uses_last_request_ratio_and_never_dispatches(self):
-        event = {**self.event, 'hook_event_name': 'PostToolUse'}
+        event = {**self.event, 'hook_event_name': 'PostToolUse',
+                 'transcript_path': '/synthetic/source.jsonl'}
         usage = {'lastRequestTokens': 49, 'modelContextWindow': 100}
-        with mock.patch.object(native_notice, 'read_context_usage', return_value=usage):
+        with mock.patch.object(native_notice, 'read_context_usage', return_value=None) as observe:
+            self.assertEqual(h.hook(event, self.engine), {})
+            entry = h.hook({**event, 'hook_event_name': 'UserPromptSubmit'}, self.engine)
+            self.assertNotIn('systemMessage', entry)
+            self.assertIn('未知', entry['hookSpecificOutput']['additionalContext'])
+            observe.return_value = usage
             self.assertEqual(h.hook(event, self.engine), {})
             usage['lastRequestTokens'] = 50
             result = h.hook(event, self.engine)

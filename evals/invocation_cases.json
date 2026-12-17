@@ -640,6 +640,198 @@
       "expected_skill": "longtask",
       "expected_entry": "modify",
       "rationale": "明确维护宿主集成与工作流合同，使用 modify；不改变常规任务的技能触发边界。"
+    },
+    {
+      "id": "adaptive_tomorrow",
+      "prompt": "沿用现有接口完成导出，今天先做一半，明天我换台电脑继续。保留还没验的部分。",
+      "should_trigger": true,
+      "expected_entry": "continue",
+      "rationale": "实现沿用已有接口，跨机恢复需要单项断点。",
+      "expected_skill": "longtask"
+    },
+    {
+      "id": "adaptive_after_pause",
+      "prompt": "昨天的导入做完了一半，有有效检查点，接上吧。先看上次失败的那个空文件。",
+      "should_trigger": true,
+      "expected_entry": "continue",
+      "rationale": "恢复先前实施并复验。",
+      "expected_skill": "longtask"
+    },
+    {
+      "id": "adaptive_correction",
+      "prompt": "按跨天导出任务原来的时限继续。五秒必须达标，十倍只是希望，别再用先前那个缓存建议。",
+      "should_trigger": true,
+      "expected_entry": "continue",
+      "rationale": "保留硬验收和纠正，手段变化不改变产品合同。",
+      "expected_skill": "longtask"
+    },
+    {
+      "id": "adaptive_question_resume",
+      "prompt": "刚才只是问 Redis 的原理。回到已有的跨会话检查点，接着做无缓存方案。",
+      "should_trigger": true,
+      "expected_entry": "continue",
+      "rationale": "返回既有实施。",
+      "expected_skill": "longtask"
+    },
+    {
+      "id": "adaptive_missed",
+      "prompt": "所有包都绿了，但跨会话任务里承诺的只读账号还没测。继续补齐验收并保留结果。",
+      "should_trigger": true,
+      "expected_entry": "continue",
+      "rationale": "总目标覆盖优先。",
+      "expected_skill": "longtask"
+    },
+    {
+      "id": "adaptive_shared",
+      "prompt": "按现有合同让两组各自在不同工作树完成解析和展示，最后接到同一条验收链上。",
+      "should_trigger": true,
+      "expected_entry": "continue",
+      "rationale": "有独立写集和集成责任。",
+      "expected_skill": "longtask"
+    },
+    {
+      "id": "adaptive_strict",
+      "prompt": "只复核这次跨窗口发布的权限修复。按各包的冻结版本做独立审查，列出覆盖缺口。",
+      "should_trigger": true,
+      "expected_entry": "review",
+      "rationale": "独立验收多方交付，只读。",
+      "expected_skill": "longtask"
+    },
+    {
+      "id": "adaptive_stale",
+      "prompt": "只审查这个带未结束检查点的长期任务，看哪些通过记录在最新提交后还有效。不要改状态。",
+      "should_trigger": true,
+      "expected_entry": "review",
+      "rationale": "核验版本绑定。",
+      "expected_skill": "longtask"
+    },
+    {
+      "id": "adaptive_new",
+      "prompt": "从空目录开始，这周先定合同，下周再开发。请留下换人也能接着用的验收计划。",
+      "should_trigger": true,
+      "expected_entry": "setup",
+      "rationale": "从零建立可恢复计划。",
+      "expected_skill": "longtask"
+    },
+    {
+      "id": "adaptive_recover_design",
+      "prompt": "旧系统只有代码，原作者已离开。重建有依据的模块合同，供下个月分组接手。",
+      "should_trigger": true,
+      "expected_entry": "retrofit",
+      "rationale": "接入缺失合同的旧项目。",
+      "expected_skill": "longtask"
+    },
+    {
+      "id": "adaptive_replace_contract",
+      "prompt": "把已批准的跨会话迁移计划从停机迁移改成双写。修订回滚边界并标出要重验的工作包。",
+      "should_trigger": true,
+      "expected_entry": "modify",
+      "rationale": "修改迁移合同。",
+      "expected_skill": "longtask"
+    },
+    {
+      "id": "adaptive_resume_implicit",
+      "prompt": "Resume the existing checkpoint for the export job. Preserve pending checks so another shift can finish.",
+      "should_trigger": true,
+      "expected_entry": "continue",
+      "rationale": "Uses an existing implementation contract across shifts.",
+      "expected_skill": "longtask"
+    },
+    {
+      "id": "adaptive_named_discussion",
+      "prompt": "说说 longtask 的设计有什么可取之处。今天只聊想法，不要启用它。",
+      "should_trigger": false,
+      "expected_entry": null,
+      "rationale": "名称被讨论，未委托执行。",
+      "expected_skill": null
+    },
+    {
+      "id": "adaptive_mentioned_version",
+      "prompt": "把新闻里 Longtask 5.0 的介绍翻译成中文。",
+      "should_trigger": false,
+      "expected_entry": null,
+      "rationale": "翻译无需执行。",
+      "expected_skill": null
+    },
+    {
+      "id": "adaptive_mention_only",
+      "prompt": "Is the word longtask in this README? Just tell me where.",
+      "should_trigger": false,
+      "expected_entry": null,
+      "rationale": "A text lookup is not orchestration.",
+      "expected_skill": null
+    },
+    {
+      "id": "adaptive_no_write_plan",
+      "prompt": "只讨论一下跨月项目有哪些风险，别建计划、别改文件。",
+      "should_trigger": false,
+      "expected_entry": null,
+      "rationale": "仅讨论，无持久需求。",
+      "expected_skill": null
+    },
+    {
+      "id": "adaptive_short_status",
+      "prompt": "刚才那个拼写错误改好了吗？只看一下 diff。",
+      "should_trigger": false,
+      "expected_entry": null,
+      "rationale": "日常状态询问。",
+      "expected_skill": null
+    },
+    {
+      "id": "adaptive_compact_talk",
+      "prompt": "解释一下聊天压缩和开新窗口的差别。",
+      "should_trigger": false,
+      "expected_entry": null,
+      "rationale": "描述压缩不会触发恢复。",
+      "expected_skill": null
+    },
+    {
+      "id": "adaptive_cache_question",
+      "prompt": "缓存一般能改善导出速度吗？先讲原理，别查项目。",
+      "should_trigger": false,
+      "expected_entry": null,
+      "rationale": "只解释原理。",
+      "expected_skill": null
+    },
+    {
+      "id": "adaptive_strict_small",
+      "prompt": "只在当前聊天里复核这行权限判断，不落盘。",
+      "should_trigger": false,
+      "expected_entry": null,
+      "rationale": "风险影响审查强度，单次复核不需持久编排。",
+      "expected_skill": null
+    },
+    {
+      "id": "adaptive_no_recovery",
+      "prompt": "日志虽长，今天只定位最后一次失败的原因，不建任务。",
+      "should_trigger": false,
+      "expected_entry": null,
+      "rationale": "上下文长度不能决定持久化。",
+      "expected_skill": null
+    },
+    {
+      "id": "adaptive_several_checks",
+      "prompt": "这个函数补两个边界用例，本次一起跑完就行。",
+      "should_trigger": false,
+      "expected_entry": null,
+      "rationale": "多个断言不构成独立交付。",
+      "expected_skill": null
+    },
+    {
+      "id": "adaptive_already_done",
+      "prompt": "把昨天已交付的结果改写成一句简报，不重新启动任务。",
+      "should_trigger": false,
+      "expected_entry": null,
+      "rationale": "不要恢复已结束的任务。",
+      "expected_skill": null
+    },
+    {
+      "id": "adaptive_ambition",
+      "prompt": "只用现成样本算一下从 20 秒到 4 秒快了几倍，不用优化代码。",
+      "should_trigger": false,
+      "expected_entry": null,
+      "rationale": "量化结果没有工作流。",
+      "expected_skill": null
     }
   ]
 }

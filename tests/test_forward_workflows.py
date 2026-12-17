@@ -151,7 +151,7 @@ The user accepted AC-one and AC-two.
         self.assertFalse(result['implementation_started'])
 
     def test_executable_tutorial_preserves_knowledge_and_cleans_checkpoint(self) -> None:
-        for scenario in ("lifecycle", "recovery", "modify", "worktree"):
+        for scenario in ("lifecycle", "single", "self-check", "recovery", "modify", "worktree"):
             with self.subTest(scenario=scenario):
                 result = subprocess.run(
                     [sys.executable, str(PROJECT / "scripts/demo_workflow.py"), "--scenario", scenario],

@@ -1,7 +1,7 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://raw.githubusercontent.com/J-ChenX/longtask/main/references/state.schema.json",
-  "title": "Longtask v3 transient project checkpoint",
+  "title": "Longtask manual and managed project checkpoints",
   "description": "Singleton .longtask/state.json for unfinished work only. Finish merges knowledge into project content and removes checkpoint and journal; task_id is a fresh runtime-minted CAS generation identity, never an archive path.",
   "$defs": {
     "workspaceManifest": {
@@ -48,6 +48,11 @@
         "recorded_at": {"type": "string", "format": "date-time"}
       },
       "allOf": [
+        {
+          "if": {"properties": {"details": {"type": "object", "required": ["record_semantics"],
+                    "properties": {"record_semantics": {"const": "non_validation"}}}}},
+          "then": {"properties": {"kind": {"enum": ["discovery", "test"]}}}
+        },
         {
           "if": {"properties": {"kind": {"const": "review"}}, "required": ["kind"]},
           "then": {
@@ -244,11 +249,56 @@
     "approved_digest", "approval", "review", "work_packages", "validation_evidence", "blockers",
     "resolved_blockers", "handoff", "next_action", "updated_at"
   ],
+  "allOf": [{
+    "if": {"required": ["criteria"]},
+    "then": {"required": ["lifecycle"], "properties": {"schema_version": {"const": 5}}},
+    "else": {
+      "if": {"required": ["lifecycle"]},
+      "then": {"properties": {"schema_version": {"const": 4}}},
+      "else": {"properties": {"schema_version": {"const": 3}}}
+    }
+  }, {
+    "if": {"required": ["self_check_actor"]},
+    "then": {"required": ["criteria"], "properties": {
+      "mode": {"const": "continue"},
+      "approval_policy": {"enum": ["guarded", "autonomous"]},
+      "work_packages": {"minItems": 1, "maxItems": 1, "items": {"properties": {
+        "id": {"const": "item"}, "risk_level": {"const": "low"},
+        "required_review_roles": {"maxItems": 0}, "write_set": {"minItems": 1}
+      }}}
+    }}
+  }, {
+    "if": {"properties": {"review": {"properties": {"status": {"const": "self_checked"}}}}},
+    "then": {"required": ["self_check_actor"], "properties": {
+      "phase": {"const": "complete"}, "status": {"const": "complete"},
+      "approval": {"type": "null"}, "approved_digest": {"type": "null"}
+    }}
+  }],
   "properties": {
-    "schema_version": {"const": 3},
-    "skill_version": {"description": "Checkpoint creation version, preserved on compatible updates. Minor and patch versions within the runtime major share the recovery contract; other state and evidence checks still apply.", "type": "string", "pattern": "^4\\.(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)(?![\\s\\S])"},
+    "schema_version": {"enum": [3, 4, 5]},
+    "criteria": {
+      "type": "object", "additionalProperties": false,
+      "required": ["checks", "constraints", "challenge", "source", "supersedes"],
+      "properties": {
+        "checks": {"type": "array", "minItems": 1, "uniqueItems": true, "items": {"type": "string", "pattern": "^\\S(?:[\\s\\S]*\\S)?$"}},
+        "constraints": {"type": "array", "uniqueItems": true, "items": {"type": "string", "pattern": "^\\S(?:[\\s\\S]*\\S)?$"}},
+        "source": {"type": "string", "pattern": "\\S"},
+        "challenge": {"type": ["string", "null"], "pattern": "\\S"},
+        "supersedes": {"type": ["string", "null"], "pattern": "\\S"}
+      }
+    },
+    "self_check_actor": {"$ref": "#/$defs/actor"},
+    "skill_version": {"description": "Checkpoint creation version, preserved on compatible updates. Minor and patch versions within the runtime major share the recovery contract; other state and evidence checks still apply.", "type": "string", "pattern": "^5\\.(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)(?![\\s\\S])"},
     "task_id": {"description": "Runtime-minted generation identity: optional human prefix plus 32 random hex characters. Clients must use the returned value for CAS; it is not a storage path.", "type": "string", "pattern": "^(?!.*\\.\\.)[a-z0-9][a-z0-9._-]{0,63}$"},
     "mode": {"enum": ["setup", "continue", "review", "modify", "retrofit"]},
+    "lifecycle": {
+      "description": "Present after explicit managed lifecycle selection. Retains identifiers and independent-review exclusions after superseded packages are reclaimed.",
+      "type": "object", "additionalProperties": false, "required": ["retired_package_ids", "contributors"],
+      "properties": {
+        "retired_package_ids": {"type": "array", "uniqueItems": true, "items": {"type": "string", "minLength": 1}},
+        "contributors": {"type": "array", "uniqueItems": true, "items": {"$ref": "#/$defs/actor"}}
+      }
+    },
     "approval_policy": {"enum": ["interactive", "guarded", "autonomous"]},
     "phase": {"enum": ["discovery", "architecture", "documentation", "execution", "review", "complete"]},
     "status": {"enum": ["planned", "active", "awaiting_approval", "blocked", "failed", "complete", "superseded"]},
@@ -277,7 +327,7 @@
       "additionalProperties": false,
       "required": ["status", "reviewed_digest", "unresolved_blockers"],
       "properties": {
-        "status": {"enum": ["not_started", "in_progress", "failed", "conditionally_approved", "approved", "superseded"]},
+        "status": {"enum": ["self_checked", "not_started", "in_progress", "failed", "conditionally_approved", "approved", "superseded"]},
         "reviewed_digest": {"type": ["string", "null"], "pattern": "^sha256:[0-9a-f]{64}$"},
         "unresolved_blockers": {"type": "integer", "minimum": 0}
       }
@@ -316,7 +366,13 @@
             "type": "array", "minItems": 1, "uniqueItems": true,
             "items": {"$ref": "#/$defs/actor"}
           },
-          "evidence": {"type": "array", "items": {"$ref": "#/$defs/evidence"}},
+          "evidence": {"type": "array", "items": {
+            "$ref": "#/$defs/evidence",
+            "properties": {
+              "kind": {"not": {"const": "discovery"}},
+              "details": {"properties": {"record_semantics": {"not": {"const": "non_validation"}}}}
+            }
+          }},
           "acceptance_evidence_start": {"type": "integer", "minimum": 0},
           "baseline_manifest": {"$ref": "#/$defs/workspaceManifest"},
           "execution_group": {"type": "string", "pattern": "^[0-9a-f]{32}$"},

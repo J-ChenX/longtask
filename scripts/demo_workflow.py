@@ -66,9 +66,9 @@ def demonstrate(scenario: str = 'lifecycle') -> dict:
         def command(name: str, *args: str, actor: str = 'demo-author') -> dict:
             nonlocal state
             argv = [sys.executable, str(SCRIPT), name, '--root', str(root)]
-            if name not in {'init', 'route', 'doctor', 'validate'}:
+            if name not in {'init', 'route', 'doctor', 'validate', 'context'}:
                 argv += ['--expected-task-id', state['task_id'], '--expected-revision', str(state['revision'])]
-            if name not in {'route', 'doctor', 'validate'}:
+            if name not in {'route', 'doctor', 'validate', 'context'}:
                 argv += ['--actor', actor]
             process = subprocess.run([*argv, *args], capture_output=True, text=True, check=False, timeout=30)
             if process.returncode:
@@ -80,19 +80,19 @@ def demonstrate(scenario: str = 'lifecycle') -> dict:
             return result
 
         def evidence(kind: str, check: str, *, package: str | None = None,
-                     result: str = 'pass', actor: str = 'demo-author', details: dict | None = None) -> None:
+                     result: str = 'pass', actor: str = 'demo-author', details: dict | None = None) -> dict:
             args = ['--kind', kind, '--check-id', check, '--summary', f'Demo fixture: {check}', '--result', result]
             if package:
                 args += ['--package-id', package]
             if details:
                 args += ['--details', json.dumps(details)]
-            command('evidence', *args, actor=actor)
+            return command('evidence', *args, actor=actor)
 
         def advance(phase: str) -> None:
             evidence(f"phase:{state['phase']}", f"phase:{state['phase']}")
             command('transition', '--phase', phase, '--status', 'active')
 
-        def review() -> None:
+        def review() -> dict:
             evidence('review', 'demo-review', actor='demo-reviewer', details={
                 **{key: state[key] for key in ('task_id', 'evidence_epoch', 'head_commit')},
                 'reviewer': 'demo-reviewer', 'role': 'quality', 'scope': ['isolated tutorial fixture'],
@@ -100,32 +100,47 @@ def demonstrate(scenario: str = 'lifecycle') -> dict:
                 'base_revision': state['artifact_digest'], 'artifact_digest': state['artifact_digest'],
                 'status': 'approved', 'findings': [], 'evidence': ['Synthetic tutorial review envelope'],
                 'coverage_gaps': [], 'assumptions': ['Role labels are simulated; this is not independent release approval.']})
-            command('approve', '--scope', 'review', actor='demo-approver')
-            evidence('phase:review', 'phase:review')
-            command('transition', '--phase', 'complete', '--status', 'complete')
+            approval = command('approve', '--scope', 'review', actor='demo-approver')
+            if approval.get('finished'):
+                return approval
+            return command('evidence', '--kind', 'phase:review', '--check-id', 'phase:review',
+                           '--summary', 'Demo review exit', '--result', 'pass')
 
         def git(at: Path, *args: str) -> None:
             subprocess.run(['git', '-C', str(at), *args], capture_output=True, check=True, timeout=30)
 
-        command('init', '--mode', 'setup', '--goal', 'Tutorial fixture prints 42 and preserves current project knowledge')
-        advance('architecture')
+        goal = 'Tutorial fixture prints 42 and preserves current project knowledge'
+        single = scenario in {'single', 'self-check'}
+        self_check = scenario == 'self-check'
+        if not single:
+            command('init', '--managed', '--mode', 'setup', '--goal', goal)
+            advance('architecture')
         (root / 'docs').mkdir()
         (root / 'docs/ARCHITECTURE.md').write_text('# Tutorial fixture\n\nApproved: app.py prints 42. Verify by executing it.\n')
-        advance('documentation')
-        advance('execution')
+        if single:
+            item = {'criteria': {'checks': ['prints-42'], 'source': 'docs/ARCHITECTURE.md'},
+                    'write_set': ['app.py'], 'risk': 'isolated fixture', 'risk_level': 'low',
+                    'required_review_roles': [] if self_check else ['quality'],
+                    'rollback': 'Discard this temporary fixture'}
+            command('init', '--managed', '--mode', 'continue', '--goal', goal, '--item', json.dumps(item),
+                    *(['--allow-self-check'] if self_check else []))
+        else:
+            advance('documentation')
+            advance('execution')
         if scenario == 'worktree':
             git(root, 'init', '-q')
             git(root, 'add', '.')
             git(root, '-c', 'user.name=demo', '-c', 'user.email=demo@example.invalid', 'commit', '-qm', 'fixture baseline')
             command('checkpoint')
-        package = {
-            'id': 'output', 'objective': 'Print 42', 'status': 'active', 'dependencies': [],
-            'affected_modules': ['demo'], 'write_set': ['app.py'], 'acceptance_checks': ['prints-42'],
-            'base_revision': state['artifact_digest'], 'risk': 'isolated fixture', 'risk_level': 'low',
-            'required_review_roles': ['quality'], 'rollback': 'Discard this temporary fixture',
-            'stopping_condition': 'Any CLI or execution check fails', 'owner': None,
-            'lease_expires': None, 'contributors': []}
-        command('package', '--data', json.dumps(package))
+        if not single:
+            package = {
+                'id': 'output', 'objective': 'Print 42', 'status': 'active', 'dependencies': [],
+                'affected_modules': ['demo'], 'write_set': ['app.py'], 'acceptance_checks': ['prints-42'],
+                'base_revision': state['artifact_digest'], 'risk': 'isolated fixture', 'risk_level': 'low',
+                'required_review_roles': ['quality'], 'rollback': 'Discard this temporary fixture',
+                'stopping_condition': 'Any CLI or execution check fails', 'owner': None,
+                'lease_expires': None, 'contributors': []}
+            command('package', '--data', json.dumps(package))
         if scenario == 'modify':
             command('modify', '--package-id', 'output', '--reason', 'User requests an explicit replacement contract')
             command('approve', '--scope', 'design')
@@ -147,23 +162,40 @@ def demonstrate(scenario: str = 'lifecycle') -> dict:
             git(root, 'worktree', 'remove', '--force', str(worker))
         else:
             (root / 'app.py').write_text('print(42)\n')
+        if single:
+            command('checkpoint', '--next-action', 'Run the approved fixture and verify knowledge.')
+            context = command('context', '--resume-choice', 'resume')
+            if not context['recovery']['selection_available']:
+                raise RuntimeError('single item has no fresh resume point')
         observed = subprocess.run([sys.executable, str(root / 'app.py')], capture_output=True, text=True, check=True)
         if observed.stdout.strip() != '42':
             raise RuntimeError('fixture acceptance failed')
-        package_id = package['id']
-        evidence('test', 'prints-42', package=package_id)
-        package['status'] = 'complete'
-        command('package', '--data', json.dumps(package))
-        evidence('knowledge', 'current-project-content')
-        advance('review')
-        review()
+        if single:
+            finished = command('verify-item', '--data', json.dumps({
+                'binding': context['binding'], 'checks': {'prints-42': 'app.py printed 42'},
+                'execution': 'Executed the fixture in the target interpreter',
+                'knowledge': 'Checked the original approved output in docs/ARCHITECTURE.md',
+            }), *(['--self-check'] if self_check else []))
+            if self_check and (finished.get('verification') != 'self_checked'
+                               or finished.get('independently_reviewed') is not False):
+                raise RuntimeError('missing explicit self-check receipt')
+        else:
+            package_id = package['id']
+            evidence('test', 'prints-42', package=package_id)
+            package['status'] = 'complete'
+            command('package', '--data', json.dumps(package))
+            if scenario != 'recovery':
+                evidence('knowledge', 'current-project-content')
+            advance('review')
         if scenario == 'recovery':
+            review()
             evidence('test', 'external-fixture', result='fail', actor='demo-test-operator')
             evidence('test', 'external-fixture', actor='demo-independent-tester',
                      details={'recovery_observation': 'The isolated external fixture was restarted and independently checked.'})
-            review()
+            evidence('knowledge', 'current-project-content')
         digest = state['artifact_digest']
-        finished = command('finish')
+        if not self_check:
+            finished = review()
         if not finished['finished'] or (root / '.longtask/state.json').exists():
             raise RuntimeError('fixture cleanup failed')
         return {'scenario': scenario, 'passed': True, 'assurance': 'synthetic_cli_tutorial',
@@ -174,7 +206,7 @@ def demonstrate(scenario: str = 'lifecycle') -> dict:
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--scenario', choices=('planning', 'lifecycle', 'recovery', 'modify', 'worktree'), default='lifecycle')
+    parser.add_argument('--scenario', choices=('planning', 'single', 'self-check', 'lifecycle', 'recovery', 'modify', 'worktree'), default='lifecycle')
     args = parser.parse_args()
     print(json.dumps(demonstrate(args.scenario), ensure_ascii=False, indent=2))
     return 0

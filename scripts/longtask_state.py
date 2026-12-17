@@ -17,8 +17,11 @@ import unicodedata
 from collections.abc import Iterator
 from contextlib import contextmanager
 from datetime import datetime, timezone
+from urllib.parse import unquote
 from pathlib import Path
 from typing import Any
+
+import task_contract
 
 if os.name == "nt":
     import windows_fs as fs
@@ -28,7 +31,9 @@ else:
 DIRECTORY_FLAGS = os.O_RDONLY | fs.O_DIRECTORY | fs.O_NOFOLLOW
 
 SCHEMA_VERSION = 3
-SKILL_VERSION = "4.6.2"
+MANAGED_SCHEMA_VERSION = 4
+CRITERIA_SCHEMA_VERSION = 5
+SKILL_VERSION = "5.0.0"
 TASK_ID = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}$")
 ACTOR = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:@-]{0,127}$")
 DIGEST = re.compile(r"^sha256:[0-9a-f]{64}$")
@@ -36,8 +41,8 @@ PHASES = ("discovery", "architecture", "documentation", "execution", "review", "
 STATUSES = ("planned", "active", "awaiting_approval", "blocked", "failed", "complete", "superseded")
 MODES = ("setup", "continue", "review", "modify", "retrofit")
 APPROVAL_POLICIES = ("interactive", "guarded", "autonomous")
-REVIEW_STATUSES = ("not_started", "in_progress", "failed", "conditionally_approved", "approved", "superseded")
-RUNTIME_NAMES = {"state.json", "events.jsonl", ".state.lock", ".initializing.json", ".finishing.json"}
+REVIEW_STATUSES = ("self_checked", "not_started", "in_progress", "failed", "conditionally_approved", "approved", "superseded")
+RUNTIME_NAMES = {"state.json", "events.jsonl", ".state.lock", ".initializing.json", ".finishing.json", ".retiring.json"}
 IGNORED_PARTS = {".git", "__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache"}
 HASH_CHUNK_BYTES = 1024 * 1024
 MAX_WORKSPACE_FILE_BYTES = 64 * 1024 * 1024
@@ -48,7 +53,7 @@ STATE_REQUIRED_KEYS = {
     "approval", "review", "work_packages", "validation_evidence", "blockers", "resolved_blockers",
     "handoff", "next_action", "updated_at",
 }
-STATE_KEYS = STATE_REQUIRED_KEYS
+STATE_KEYS = STATE_REQUIRED_KEYS | {"lifecycle", "criteria", "self_check_actor"}
 APPROVAL_KEYS = {"scope", "digest", "head_commit", "actor", "approved_at"}
 REVIEW_KEYS = {"status", "reviewed_digest", "unresolved_blockers"}
 EVIDENCE_KEYS = {
@@ -475,6 +480,8 @@ def active_state_path(root: Path) -> Path:
         raise StateError("checkpoint initialization interrupted; retry the identical init request")
     if ".finishing.json" in names:
         raise StateError("checkpoint cleanup interrupted; retry finish with the observed identity")
+    if ".retiring.json" in names:
+        raise StateError("retirement interrupted; retry retire with the observed identity")
     return directory / "state.json"
 
 
@@ -764,7 +771,7 @@ def append_event(directory: Path, event: str, actor: str, revision: int, details
 
 
 def validate_event_log(
-    directory: Path, expected_revision: Any, *, allow_ahead_to: int | None = None,
+    directory: Path, expected_revision: Any, *, allow_ahead_to: int | None = None, managed: bool = False,
 ) -> list[str]:
     """Validate the recoverable audit stream against the state commitment."""
     errors: list[str] = []
@@ -812,8 +819,12 @@ def validate_event_log(
         if previous is not None:
             if revision <= previous:
                 errors.append(f"event log line {index} revision is not strictly increasing")
-            elif revision != previous + 1 and record.get("event") != "event_gap_reconciled":
+            elif revision != previous + 1 and record.get("event") not in {"event_gap_reconciled", "history_compacted"}:
                 errors.append(f"event log line {index} skips revisions without reconciliation")
+        if record.get("event") == "history_compacted" and (
+            not managed or index != 2 or previous != 0 or record.get("details") != {"through_revision": revision}
+        ):
+            errors.append(f"event log line {index} has an invalid compaction boundary")
         if not isinstance(record.get("event"), str) or not record.get("event"):
             errors.append(f"event log line {index} has an invalid event")
         if not actor_valid(record.get("actor")):
@@ -970,12 +981,13 @@ def validate_handoff(value: Any, state: dict[str, Any] | None = None) -> list[st
     return errors
 
 
+def valid_version(version: Any) -> bool:
+    return isinstance(version, str) and bool(re.fullmatch(r"(?:0|[1-9][0-9]*)(?:\.(?:0|[1-9][0-9]*)){2}", version))
+
+
 def skill_version_supported(version: Any) -> bool:
     """同一大版本共享恢复合同；保留检查点原版本，不通过改写版本绕过结构校验。"""
-    if not isinstance(version, str):
-        return False
-    match = re.fullmatch(r"(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)", version)
-    return match is not None and match[1] == SKILL_VERSION.split(".")[0]
+    return valid_version(version) and version.partition(".")[0] == SKILL_VERSION.partition(".")[0]
 
 
 def validate_state(
@@ -989,7 +1001,24 @@ def validate_state(
     if unexpected:
         errors.append(f"unexpected state keys: {', '.join(sorted(unexpected))}")
 
-    if data["schema_version"] != SCHEMA_VERSION:
+    if "lifecycle" in data:
+        history = data["lifecycle"]
+        if not isinstance(history, dict) or set(history) != {"retired_package_ids", "contributors"}:
+            return ["invalid managed lifecycle metadata"]
+        for key, valid in (("retired_package_ids", lambda v: isinstance(v, str) and bool(v)),
+                           ("contributors", actor_valid)):
+            items = history[key]
+            if not isinstance(items, list) or not all(valid(v) for v in items) or len(items) != len(set(items)):
+                return [f"invalid lifecycle.{key}"]
+        if isinstance(data["work_packages"], list) and set(history["retired_package_ids"]).intersection(
+            p["id"] for p in data["work_packages"] if isinstance(p, dict) and isinstance(p.get("id"), str)
+        ):
+            return ["retired package ID cannot be reused"]
+    expected_schema = (CRITERIA_SCHEMA_VERSION if "criteria" in data else
+                       MANAGED_SCHEMA_VERSION if "lifecycle" in data else SCHEMA_VERSION)
+    if "self_check_actor" in data and not actor_valid(data["self_check_actor"]):
+        errors.append("invalid self_check_actor")
+    if type(data["schema_version"]) is not int or data["schema_version"] != expected_schema:
         errors.append(f"unsupported schema_version: {data['schema_version']!r}")
     if not skill_version_supported(data["skill_version"]):
         errors.append(f"unsupported skill_version: {data['skill_version']!r}")
@@ -1121,14 +1150,16 @@ def validate_state(
             errors.append("blocker ids cannot be reused after resolution: " + ", ".join(reused))
 
     errors.extend(validate_handoff(data["handoff"], data))
+    if not errors:
+        errors.extend(task_contract.validate(data))
 
     if root is not None and isinstance(data.get("task_id"), str) and task_id_valid(data["task_id"]):
         ahead_to = data.get("revision") if allow_event_log_ahead else None
         errors.extend(validate_event_log(
-            task_dir(root, data["task_id"]), data.get("event_revision"), allow_ahead_to=ahead_to,
+            task_dir(root, data["task_id"]), data.get("event_revision"), allow_ahead_to=ahead_to, managed="lifecycle" in data,
         ))
 
-    if (data["status"] == "complete" or data["phase"] == "complete") and isinstance(data["review"], dict) and isinstance(data["work_packages"], list) and isinstance(data["blockers"], list):
+    if not errors and (data["status"] == "complete" or data["phase"] == "complete") and isinstance(data["review"], dict) and isinstance(data["work_packages"], list) and isinstance(data["blockers"], list):
         errors.extend(completion_errors(data, None if allow_workspace_drift else root))
     return errors
 
@@ -1277,6 +1308,11 @@ def validate_packages(packages: list[Any]) -> list[str]:
             else:
                 for evidence_index, item in enumerate(package_evidence):
                     errors.extend(validate_evidence(item, f"work package {package_id} evidence[{evidence_index}]"))
+                    if isinstance(item, dict) and (
+                        item.get("kind") == "discovery" or
+                        (isinstance(item.get("details"), dict) and item["details"].get("record_semantics") == "non_validation")
+                    ):
+                        errors.append("discovery or non_validation cannot be package verification evidence")
         if package_status == "complete":
             evidence = package_acceptance_evidence(package)
             if not isinstance(evidence, list) or not evidence:
@@ -1357,16 +1393,7 @@ def current_package_evidence_errors(
     for package in packages:
         if not isinstance(package, dict) or package.get("status") != "complete":
             continue
-        latest_by_check: dict[str, dict[str, Any]] = {}
-        evidence = package_acceptance_evidence(package)
-        for item in evidence:
-            if (
-                isinstance(item, dict)
-                and isinstance(item.get("check_id"), str)
-                and item.get("artifact_digest") == artifact
-                and item.get("evidence_epoch") == evidence_epoch
-            ):
-                latest_by_check[item["check_id"]] = item
+        latest_by_check = task_contract.package_verdicts(package, artifact, evidence_epoch)
         checks = package.get("acceptance_checks") if isinstance(package.get("acceptance_checks"), list) else []
         if not checks:
             errors.append(
@@ -1404,6 +1431,9 @@ def validate_evidence(evidence: Any, label: str) -> list[str]:
     if type(evidence.get("evidence_epoch")) is not int or evidence.get("evidence_epoch", -1) < 0:
         errors.append(f"{label}.evidence_epoch must be a non-negative integer")
     details = evidence.get("details")
+    if (isinstance(details, dict) and details.get("record_semantics") == "non_validation"
+            and evidence.get("kind") not in ("discovery", "test")):
+        errors.append(f"{label}: non_validation cannot satisfy evidence gates")
     if details is not None and not isinstance(details, dict):
         errors.append(f"{label}.details must be an object or null")
     if isinstance(details, dict) and "recovery_observation" in details and (
@@ -1803,11 +1833,11 @@ def latest_current_checks(state: dict[str, Any], kind: str) -> list[dict[str, An
 
 
 def review_coverage_errors(
-    packages: list[Any], reviews: list[dict[str, Any]], approval_actor: Any,
+    packages: list[Any], reviews: list[dict[str, Any]], approval_actor: Any, retired_contributors: tuple | list = (),
 ) -> list[str]:
     """Check independent review coverage against each concrete work package."""
     errors: list[str] = []
-    contributors = package_contributor_actors(packages)
+    contributors = package_contributor_actors(packages) | set(retired_contributors)
     independent = [
         item for item in reviews
         if item.get("actor") != approval_actor and item.get("actor") not in contributors
@@ -1877,10 +1907,11 @@ def verification_recovery(state: dict[str, Any], approver: Any) -> tuple[list[st
             failures[key] = item
     errors: list[str] = []
     boundary = -1
-    contributors = package_contributor_actors(state.get("work_packages", []))
+    contributors = package_contributor_actors(state.get("work_packages", [])) | set(state.get("lifecycle", {}).get("contributors", []))
     for key, failed in failures.items():
         retry = latest[key]
-        if retry.get("result") != "pass":
+        if (retry.get("result") != "pass" or retry.get("kind") == "discovery"
+                or (retry.get("details") or {}).get("record_semantics") == "non_validation"):
             errors.append(f"verification retry still failing: {key[1]}")
         elif retry.get("actor") in contributors | {approver, failed.get("actor")}:
             errors.append(f"verification retry requires an independent actor: {key[1]}")
@@ -1918,7 +1949,11 @@ def completion_errors(data: dict[str, Any], root: Path | None) -> list[str]:
     if not passing_evidence:
         errors.append("completion requires validation evidence")
     phase_review = [item for item in passing_evidence if item.get("kind") == "phase:review"]
-    if not phase_review:
+    unmapped = task_contract.missing_coverage(data)
+    if unmapped:
+        errors.append("unmapped goal checks: " + ", ".join(unmapped))
+    self_checked = data["review"]["status"] == "self_checked"
+    if not self_checked and not phase_review:
         errors.append("completion requires current passing evidence kind=phase:review")
     errors.extend(current_package_evidence_errors(
         data["work_packages"], data.get("artifact_digest"), data.get("evidence_epoch")
@@ -1937,12 +1972,21 @@ def completion_errors(data: dict[str, Any], root: Path | None) -> list[str]:
     approval_actor = data.get("approval", {}).get("actor") if isinstance(data.get("approval"), dict) else None
     recovery_errors, recovery_boundary = verification_recovery(data, approval_actor)
     errors.extend(recovery_errors)
+    if self_checked:
+        if not task_contract.self_check_eligible(data):
+            errors.append("ineligible self-check")
+        if not knowledge_ready(data) or not latest_current_checks(data, "phase:execution"):
+            errors.append("self-check requires current knowledge and execution evidence")
+        if root is not None and (data["artifact_digest"] != artifact_digest(root) or data["head_commit"] != git_head(root)):
+            errors.append("workspace changed after self-check")
+        return errors
     passing_reviews = [
         item for index, item in enumerate(data.get("validation_evidence", []))
         if index > recovery_boundary and item in passing_evidence
         and item.get("kind") == "review" and item.get("actor") != approval_actor
     ]
-    errors.extend(review_coverage_errors(data["work_packages"], passing_reviews, approval_actor))
+    errors.extend(review_coverage_errors(data["work_packages"], passing_reviews, approval_actor,
+                                         data.get("lifecycle", {}).get("contributors", [])))
     if any(
         isinstance(item, dict) and item.get("kind") == "review" and item.get("result") == "fail"
         and item.get("artifact_digest") == data.get("artifact_digest")
@@ -1967,6 +2011,124 @@ def completion_errors(data: dict[str, Any], root: Path | None) -> list[str]:
     return errors
 
 
+def prune_history(state: dict[str, Any]) -> None:
+    """Keep live packages, recovery inputs and their dependency closure."""
+    handoff = state["handoff"]
+    inputs = handoff["required_inputs"]
+    # Preserve positions only up to an actual indexed reference, including the
+    # package scope of any pinned evidence. Later unrelated rows remain collectable.
+    def pinned_prefix(field: str) -> list:
+        rows = state[field]
+        end = 0
+        for ref in inputs:
+            match = re.fullmatch(rf"state:/{field}/(0|[1-9][0-9]*)(?:/.*)?", ref)
+            if match and len(match[1]) <= len(str(len(rows))):
+                index = int(match[1])
+                if index < len(rows):
+                    end = max(end, index + 1)
+        return rows[:end]
+
+    pinned_evidence = pinned_prefix("validation_evidence")
+    pinned_identities = {evidence_record_identity(e) for e in pinned_evidence}
+    packages = {p["id"]: p for p in state["work_packages"]}
+    keep = {p["id"] for p in packages.values() if p["status"] != "superseded"}
+    keep.update(p["id"] for p in pinned_prefix("work_packages"))
+    if handoff["target"]["kind"] == "work_package":
+        keep.add(handoff["target"]["ref"])
+    for ref in inputs:
+        if ref.startswith("work_package:"):
+            keep.add(unquote(ref.removeprefix("work_package:")))
+        elif ref.startswith("evidence:package:"):
+            keep.add(unquote(ref.split(":", 3)[2]))
+    epoch = state["evidence_epoch"]
+    # Reviews and phase exits have task-level consumers even when mirrored on a package.
+    for p in packages.values():
+        if any(evidence_record_identity(e) in pinned_identities or e["kind"] == "discovery" or (e["evidence_epoch"] == epoch and
+               e["kind"] in {"review", "phase:review"}) for e in p.get("evidence", [])):
+            keep.add(p["id"])
+    pending = list(keep & packages.keys())
+    while pending:
+        for dependency in packages[pending.pop()]["dependencies"]:
+            if dependency not in keep:
+                keep.add(dependency)
+                pending.append(dependency)
+    discarded = [p for p in packages.values() if p["id"] not in keep]
+    history = state["lifecycle"]
+    history["retired_package_ids"] = sorted(set(history["retired_package_ids"]) | {p["id"] for p in discarded})
+    history["contributors"] = sorted(set(history["contributors"]) | package_contributor_actors(discarded))
+    state["work_packages"] = [p for p in packages.values() if p["id"] in keep]
+    live_records = {evidence_record_identity(e) for p in state["work_packages"] for e in p.get("evidence", [])}
+    removed_records = {evidence_record_identity(e) for p in discarded for e in p.get("evidence", [])} - live_records
+    # Preserve chronological order, the last failure for independent retry, and frozen
+    # global check meanings. Within this epoch an earlier digest can become current again.
+    seen = set()
+    retained = []
+    for item in reversed(state["validation_evidence"][len(pinned_evidence):]):
+        identity = evidence_record_identity(item)
+        if identity in removed_records:
+            continue
+        if identity not in live_records:
+            key = (item["kind"], item["check_id"])
+            if item["evidence_epoch"] == epoch:
+                key += (item["artifact_digest"], item["result"])
+                if item["kind"] == "review":
+                    details = item["details"]
+                    key += (item["actor"], details["role"], tuple(sorted(details.get("covered_package_ids", []))))
+            if item["result"] == "fail" and item["kind"] == "review":
+                # Distinct findings and stale handoff bindings remain recoverable.
+                key += (item["artifact_digest"], item["evidence_epoch"], json.dumps(item["details"], sort_keys=True))
+            if key in seen:
+                continue
+            seen.add(key)
+        retained.append(item)
+    state["validation_evidence"] = pinned_evidence + retained[::-1]
+
+
+def compact_journal(directory: Path, revision: int) -> None:
+    """Both sides of the atomic replacement validate against the same committed revision."""
+    errors = validate_event_log(directory, revision, managed=True)
+    if errors:
+        raise StateError("cannot compact invalid event log: " + "; ".join(errors))
+    path = directory / "events.jsonl"
+    lines = runtime_read(path).decode("utf-8").splitlines()
+    if len(lines) < 64:
+        return
+    boundary = json.loads(lines[-2])
+    boundary.update(event="history_compacted", details={"through_revision": boundary["revision"]})
+    atomic_write(path, "\n".join((lines[0], json.dumps(boundary), lines[-1])) + "\n")
+
+
+def managed_finish_gaps(state: dict[str, Any], root: Path | None) -> list[str] | None:
+    if "lifecycle" not in state or state["phase"] not in {"review", "complete"}:
+        return None
+    if state["review"]["status"] == "self_checked":
+        return completion_errors(state, root)
+    if state["review"]["status"] != "approved" or state["status"] not in {"active", "complete"}:
+        return None
+    candidate = dict(state, phase="complete", status="complete")
+    gaps = completion_errors(candidate, root)
+    phase_exit = latest_current_checks(state, "phase:review")
+    if not phase_exit or any(e["result"] != "pass" for e in phase_exit):
+        message = "completion requires current passing evidence kind=phase:review"
+        if message not in gaps:
+            gaps.append(message)
+    if not knowledge_ready(state):
+        gaps.append("current passing kind=knowledge evidence required")
+    return gaps
+
+
+def finish_managed(root: Path, state: dict[str, Any]) -> dict[str, Any]:
+    """After a durable commit, close under the same lock, or name the remaining gates."""
+    gaps = managed_finish_gaps(state, None)
+    if gaps is None:
+        return state
+    if gaps:
+        return dict(state, finish_pending=gaps, next_action="; ".join(gaps))
+    if state["phase"] != "complete":
+        return state
+    return close_checkpoint(root, root / ".longtask", state["task_id"], state["revision"], retire=False)
+
+
 def save_mutation(
     root: Path,
     expected_task_id: str,
@@ -1980,8 +2142,21 @@ def save_mutation(
     if not task_id_valid(expected_task_id):
         raise StateError(f"invalid expected task_id: {expected_task_id!r}")
     tasks_directory = root / ".longtask"
+    reports_failure = (event == "blocker_add" or details.get("result") == "fail"
+                       or details.get("status") in {"failed", "blocked", "conditionally_approved"}
+                       or bool(details.get("unresolved_blockers")))
     with state_lock(tasks_directory):
-        check_runtime_directory(tasks_directory, reclaim_temporary=True)
+        names = check_runtime_directory(tasks_directory, reclaim_temporary=True)
+        if ".finishing.json" in names:
+            pending = json.loads(runtime_read(tasks_directory / ".finishing.json").decode("utf-8"))
+            if not isinstance(pending, dict) or "lifecycle" not in pending:
+                raise StateError("checkpoint cleanup interrupted; retry finish with the observed identity")
+            if details.get("review_required") or details.get("criteria_revised"):
+                raise StateError("review or criteria change not recorded: cleanup already started; reconcile finish first")
+            if reports_failure:
+                raise StateError("new failure not recorded: cleanup already started; retain the finding and reconcile finish first")
+            receipt = close_checkpoint(root, tasks_directory, expected_task_id, expected_revision, retire=False)
+            return dict(receipt, requested_mutation_applied=False)
         path, pointed = load_state(root)
         if pointed.get("task_id") != expected_task_id:
             raise StateError(
@@ -1998,7 +2173,24 @@ def save_mutation(
             )
         if current.get("revision") != expected_revision:
             raise StateError(f"stale revision: expected {expected_revision}, found {current.get('revision')}")
+        revoke = details.get("review_required") or details.get("criteria_revised")
+        if current["phase"] == "complete" and not reports_failure and not revoke and managed_finish_gaps(current, root) == []:
+            receipt = close_checkpoint(root, tasks_directory, expected_task_id, expected_revision, retire=False)
+            return dict(receipt, requested_mutation_applied=False)
         head = git_head(root)
+        # A grant belongs only to the original single writer and contract. It is
+        # never restored by shrinking a package set, checkpointing or editing the goal.
+        if "self_check_actor" in current and (
+            current["self_check_actor"] != actor or current["head_commit"] != head
+            or current["review"]["status"] == "self_checked" or revoke
+            or event not in {"checkpointed", "item_verified", "evidence_recorded"}
+            or reports_failure or details.get("kind") == "review" or details.get("handoff")
+        ):
+            current.pop("self_check_actor")
+            if current["review"]["status"] == "self_checked":
+                current["phase"], current["status"] = "review", "active"
+                current["next_action"] = "Recheck current evidence and obtain independent review."
+                current["review"] = {"status": "superseded", "reviewed_digest": None, "unresolved_blockers": 0}
         if current["head_commit"] != head:
             # Every mutation observes this boundary, including commands that refresh HEAD.
             current["head_commit"] = head
@@ -2014,6 +2206,13 @@ def save_mutation(
         errors = validate_state(current, root, allow_event_gap=True)
         if errors:
             raise StateError("invalid state mutation: " + "; ".join(errors))
+        if "lifecycle" in current:
+            prune_history(current)
+            if managed_finish_gaps(current, root) == []:
+                current["phase"] = current["status"] = "complete"
+            errors = validate_state(current, allow_event_gap=True)
+            if errors:
+                raise StateError("invalid managed checkpoint: " + "; ".join(errors))
         atomic_write(path, json.dumps(current, ensure_ascii=False, indent=2, sort_keys=True) + "\n")
         try:
             append_event(path.parent, event, actor, current["revision"], details)
@@ -2022,7 +2221,13 @@ def save_mutation(
         except (OSError, StateError) as exc:
             current = json.loads(runtime_read(path).decode("utf-8"))
             current["_runtime_warnings"] = [f"state persisted but event synchronization failed: {exc}"]
-        return current
+            return current
+        if "lifecycle" in current and (current["revision"] % 64 == 0 or "lifecycle" not in pointed):
+            try:
+                compact_journal(path.parent, current["revision"])
+            except (StateError, OSError) as exc:
+                current["_runtime_warnings"] = [f"revision committed; journal compaction failed: {exc}"]
+        return finish_managed(root, current)
 
 
 def build_handoff(
@@ -2049,6 +2254,115 @@ def build_handoff(
     if errors:
         raise StateError("invalid handoff: " + "; ".join(errors))
     return handoff
+
+
+def item_handoff(state: dict[str, Any], actor: str, revision: int, objective: str) -> dict[str, Any]:
+    """Derive a fresh local resume point from a bounded, current single-item contract."""
+    review = state["phase"] == "review"
+    return build_handoff({
+        "intent": "review" if review else "execute",
+        "objective": objective,
+        "reason": "Verify the original goal and mandatory constraints on this version.",
+        "target": {"kind": "work_package", "ref": "item"},
+        "required_inputs": ["state:goal", "state:/criteria", "work_package:item"],
+        "acceptance_checks": task_contract.required_checks(state["criteria"]),
+        "next_if_pass": {"intent": "verify", "objective": "Check the applicable completion requirements."},
+        "next_if_fail": {"intent": "remediate", "objective": "Repair the failure and repeat affected checks."},
+    }, state, state["artifact_digest"], state["head_commit"], actor, revision)
+
+
+def cmd_verify_item(args: argparse.Namespace) -> dict[str, Any]:
+    """Record a successful, pre-bound batch. Failures must use evidence --result fail."""
+    root = Path(args.root).absolute()
+    payload = _parse_object(args.data, "verification")
+    if set(payload) != {"binding", "checks", "execution", "knowledge"}:
+        raise StateError("expected binding, checks, execution and knowledge observations")
+    checks = payload["checks"]
+    if not isinstance(checks, dict) or not all(
+        isinstance(text, str) and text.strip() for text in (*checks.values(), payload["execution"], payload["knowledge"])
+    ):
+        raise StateError("verification requires nonblank observations for every check, execution and knowledge")
+
+    def mutate(state: dict[str, Any]) -> None:
+        item = task_contract.single_item(state)
+        if (item is None or item["status"] != "active" or item["owner"] != args.actor
+                or state["phase"] != "execution" or state["status"] != "active"
+                or package_lease_expired(item) or state["blockers"] or state["review"]["unresolved_blockers"]):
+            raise StateError("verify-item requires the active owner of one unblocked execution item")
+        if args.self_check and not task_contract.self_check_eligible(state):
+            raise StateError("self-check unavailable; independent review required")
+        if set(checks) != set(item["acceptance_checks"]):
+            raise StateError("checks must cover exactly the hard goal checks and constraints")
+        manifest = workspace_manifest(root)
+        if execution_scope_drift([item], manifest):
+            raise StateError("item has scope drift; reconcile before verification")
+        binding = {key: state[key] for key in ("task_id", "revision", "evidence_epoch", "head_commit")}
+        digest = manifest["artifact_digest"]
+        binding["artifact_digest"] = digest
+        if (payload["binding"] != binding or type(payload["binding"]["revision"]) is not int
+                or type(payload["binding"]["evidence_epoch"]) is not int or git_head(root) != state["head_commit"]):
+            raise StateError("verification binding changed; rerun checks on the current version")
+        state["artifact_digest"] = digest
+        state["approval"] = state["approved_digest"] = None
+
+        verdicts = task_contract.package_verdicts(item, digest, state["evidence_epoch"])
+        if any(e["result"] == "fail" for e in verdicts.values()):
+            raise StateError("retry failed package checks under their original kind and check ID before batching")
+        if verification_recovery(state, None)[0]:
+            raise StateError("resolve current failing global checks and independent recovery before batching")
+
+        def passed(kind: str, check: str, observation: str) -> dict[str, Any]:
+            row = {"kind": kind, "check_id": check, "summary": observation, "result": "pass",
+                   "command": None, "details": None, "recorded_at": now(), "actor": args.actor,
+                   "artifact_digest": digest, "evidence_epoch": state["evidence_epoch"]}
+            state["validation_evidence"].append(row)
+            return row
+
+        # Never drop an external observation, command or its author by
+        # appending a summary-only duplicate. Invalidated rows are not proof.
+        cutoff = item.get("acceptance_evidence_start", 0)
+        tests = {e["check_id"]: (i, e) for i, e in enumerate(item.get("evidence", []))
+                 if e["kind"] == "test"}
+        for check, observation in checks.items():
+            index, prior = tests.get(check, (-1, {}))
+            if (index >= cutoff and prior["artifact_digest"] == digest
+                    and prior["evidence_epoch"] == state["evidence_epoch"]
+                    and prior["result"] == "pass" and prior["summary"] == observation):
+                continue
+            if (prior.get("details") or {}).get("external_observations") is not None:
+                raise StateError("refresh external observations with evidence before batching: " + check)
+            item.setdefault("evidence", []).append(passed("test", check, observation))
+        for field, kind in (("execution", "phase:execution"), ("knowledge", "knowledge")):
+            summary = payload[field]
+            check_id = "global:" + hashlib.sha256(f"{kind}\0{summary}".encode()).hexdigest()[:16]
+            # Keep an already valid independent recovery under this exact
+            # identity. Re-recording it as the worker would revoke the retry.
+            previous = next((row for row in latest_current_checks(state, kind)
+                             if row["check_id"] == check_id), None)
+            if previous is None:
+                passed(kind, check_id, summary)
+            elif previous["summary"] != summary or previous["result"] != "pass":
+                raise StateError("batch conflicts with an existing check; verify its original contract")
+        if verification_recovery(state, None)[0]:
+            raise StateError("batch invalidates an independent verification recovery")
+        require_phase_exit(state)
+        item.update(status="complete", settlement_manifest=manifest)
+        item.pop("stale_evidence", None)
+        if args.self_check:
+            state["review"]["status"] = "self_checked"
+            state["phase"] = state["status"] = "complete"
+            state["next_action"] = "Self-checked only; confirm checkpoint cleanup."
+        else:
+            state.pop("self_check_actor", None)
+            state["phase"] = "review"
+            state["next_action"] = "Independently review the current item against the goal and constraints."
+            state["handoff"] = item_handoff(state, args.actor, state["revision"] + 1, state["next_action"])
+        if artifact_digest(root) != digest or git_head(root) != binding["head_commit"]:
+            raise StateError("verification observation changed before recording")
+
+    return save_mutation(root, args.expected_task_id, args.expected_revision, "item_verified",
+                         args.actor, mutate, {"self_check": args.self_check})
+
 
 
 def initial_handoff(state: dict[str, Any], actor: str) -> dict[str, Any]:
@@ -2087,7 +2401,7 @@ def validate_replacement_target(root: Path, args: argparse.Namespace) -> None:
     _, active = load_state(root)
     if expected != (active.get("task_id"), active.get("revision"), active.get("artifact_digest")):
         raise StateError("active task changed before --replace-active; prior active task CAS does not match")
-    compatible_version = active.get("schema_version") == SCHEMA_VERSION and skill_version_supported(active.get("skill_version"))
+    compatible_version = active.get("schema_version") in (SCHEMA_VERSION, MANAGED_SCHEMA_VERSION, CRITERIA_SCHEMA_VERSION) and skill_version_supported(active.get("skill_version"))
     if compatible_version and active.get("artifact_digest") != artifact_digest(root):
         raise StateError("active workspace changed before --replace-active; checkpoint and reconcile it first")
 
@@ -2106,8 +2420,30 @@ def cmd_init(args: argparse.Namespace) -> dict[str, Any]:
         "expected_task_id": args.expected_task_id, "expected_revision": args.expected_revision,
         "expected_artifact_digest": args.expected_artifact_digest,
     }
+    if getattr(args, "managed", False):
+        request["managed"] = True
+    raw_item = getattr(args, "item", None)
+    criteria = getattr(args, "criteria", None)
+    if raw_item is not None or criteria is not None:
+        if not request.get("managed") or args.mode == "review":
+            raise StateError("criteria require a managed implementation task")
+        if raw_item is not None:
+            if args.mode != "continue" or criteria is not None:
+                raise StateError("--item requires continue and includes its own criteria")
+            item = _parse_object(raw_item, "item")
+            criteria = item.pop("criteria", None)
+            request["item"] = item
+        else:
+            criteria = _parse_object(criteria, "criteria")
+        request["criteria"] = task_contract.parse_criteria(criteria)
+    if getattr(args, "allow_self_check", False):
+        if raw_item is None or args.replace_active:
+            raise StateError("self-check is available only at fresh single-item initialization")
+        request["allow_self_check"] = True
     with state_lock(directory):
         names = check_runtime_directory(directory, reclaim_temporary=True)
+        if ".retiring.json" in names:
+            raise StateError("retirement interrupted; retry retire before init")
         if ".finishing.json" in names:
             raise StateError("checkpoint cleanup interrupted; retry finish before init")
         if pending_path.name in names:
@@ -2160,9 +2496,28 @@ def cmd_init(args: argparse.Namespace) -> dict[str, Any]:
             "next_action": "Record the task acceptance criteria and work-package boundaries.",
             "updated_at": now(),
         }
-        state["handoff"] = initial_handoff(state, args.actor)
+        if request.get("managed"):
+            state["schema_version"] = MANAGED_SCHEMA_VERSION
+            state["lifecycle"] = {"retired_package_ids": [], "contributors": []}
+        if "criteria" in request:
+            state["schema_version"] = CRITERIA_SCHEMA_VERSION
+            state["criteria"] = request["criteria"]
+        if "item" in request:
+            baseline = workspace_manifest(root)
+            if baseline["artifact_digest"] != state["artifact_digest"] or head != git_head(root):
+                raise StateError("workspace changed during item initialization")
+            state["phase"] = "execution"
+            state["work_packages"] = [task_contract.item_contract(
+                request["item"], state, args.actor, baseline, secrets.token_hex(16))]
+            if request.get("allow_self_check"):
+                state["self_check_actor"] = args.actor
+            state["handoff"] = item_handoff(state, args.actor, 0, state["goal"])
+        else:
+            state["handoff"] = initial_handoff(state, args.actor)
         state["next_action"] = state["handoff"]["objective"]
         errors = validate_state(state, allow_event_gap=True)
+        if not errors and "item" in request:
+            errors.extend(validate_write_aliases(state["work_packages"], root))
         if errors:
             raise StateError("cannot initialize state: " + "; ".join(errors))
         atomic_write(pending_path, json.dumps({"request": request, "state": state}, ensure_ascii=False, sort_keys=True) + "\n")
@@ -2196,54 +2551,81 @@ def cmd_finish(args: argparse.Namespace) -> dict[str, Any]:
     root = Path(args.root).absolute()
     directory = task_dir(root, args.expected_task_id)
     with state_lock(directory):
-        names = check_runtime_directory(directory, reclaim_temporary=True)
-        marker = directory / ".finishing.json"
-        if ".initializing.json" in names:
-            raise StateError("checkpoint initialization interrupted; retry init before finish")
-        recovering = marker.name in names
-        if recovering:
-            if "state.json" in names:
-                raise StateError("cleanup marker conflicts with active state; reconcile without deleting either")
-            state = json.loads(runtime_read(marker).decode("utf-8"))
-        else:
-            _, state = load_state(root)
-        if not isinstance(state, dict):
-            raise StateError("checkpoint must contain an object")
-        if state.get("task_id") != args.expected_task_id:
-            raise StateError(f"stale task: expected {args.expected_task_id}, found {state.get('task_id')}")
-        if state.get("revision") != args.expected_revision:
-            raise StateError(f"stale revision: expected {args.expected_revision}, found {state.get('revision')}")
-        # A cleanup marker is the same already validated state, not a weaker completion receipt.
-        errors = validate_state(state, None if recovering else root)
-        if errors:
-            raise StateError("cannot finish checkpoint: " + "; ".join(errors))
-        errors.extend(completion_errors(state, root))
-        knowledge = latest_current_checks(state, "knowledge")
-        if not knowledge or any(item.get("result") != "pass" for item in knowledge):
+        return close_checkpoint(root, directory, args.expected_task_id, args.expected_revision, retire=False)
+
+
+def cmd_retire(args: argparse.Namespace) -> dict[str, Any]:
+    require_actor(args.actor)
+    if not args.writers_stopped:
+        raise StateError("retire requires stopped writers and scheduling")
+    root = Path(args.root).absolute()
+    directory = task_dir(root, args.expected_task_id)
+    with state_lock(directory):
+        return close_checkpoint(root, directory, args.expected_task_id, args.expected_revision, retire=True)
+
+
+def knowledge_ready(state: dict[str, Any]) -> bool:
+    checks = latest_current_checks(state, "knowledge")
+    return bool(checks) and all(item["result"] == "pass" for item in checks)
+
+
+def close_checkpoint(root: Path, directory: Path, task_id: str, revision: int, *, retire: bool) -> dict[str, Any]:
+    """Caller holds the stable lock. The marker records which outcome is recoverable."""
+    names = check_runtime_directory(directory, reclaim_temporary=True)
+    operation = "retire" if retire else "finish"
+    marker = ".retiring.json" if retire else ".finishing.json"
+    if (names & {".initializing.json", ".retiring.json", ".finishing.json"}) - {marker}:
+        raise StateError("another checkpoint operation is pending; retry that operation")
+    recovering = marker in names
+    if recovering:
+        if "state.json" in names:
+            raise StateError("cleanup marker conflicts with active state; reconcile without deleting either")
+        state = json.loads(runtime_read(directory / marker).decode("utf-8"))
+    else:
+        _, state = load_state(root)
+    if not isinstance(state, dict):
+        raise StateError("checkpoint must contain an object")
+    if state.get("task_id") != task_id:
+        raise StateError(f"stale task: expected {task_id}, found {state.get('task_id')}")
+    if state.get("revision") != revision:
+        raise StateError(f"stale revision: expected {revision}, found {state.get('revision')}")
+    errors = validate_state(state, None if recovering else root, allow_workspace_drift=retire)
+    if errors:
+        raise StateError(f"cannot {operation} checkpoint: " + "; ".join(errors))
+    if retire:
+        # The operator attests external shutdown. An active package still owns its write set.
+        if any(p["status"] == "active" for p in state["work_packages"]):
+            raise StateError("stop and settle active work packages before retirement")
+    else:
+        errors = completion_errors(state, root)
+        if not knowledge_ready(state):
             errors.append("finish requires current passing kind=knowledge evidence that project content is converged")
         if errors:
             raise StateError("cannot finish checkpoint: " + "; ".join(errors))
-        result = {"finished": True, "task_id": state["task_id"], "revision": state["revision"],
-                  "artifact_digest": state["artifact_digest"], "retained": [".longtask/.state.lock"]}
-        # Keep the lock inode stable across generations. Unlinking it permits two independent locks.
-        descriptor = open_directory_path(directory, create=False)
+    descriptor = open_directory_path(directory, create=False)
+    try:
+        if not recovering:
+            fs.replace("state.json", marker, src_dir_fd=descriptor, dst_dir_fd=descriptor)
+            flush_directory(descriptor)
         try:
+            fs.unlink("events.jsonl", dir_fd=descriptor)
+        except FileNotFoundError:
             if not recovering:
-                fs.replace("state.json", ".finishing.json", src_dir_fd=descriptor, dst_dir_fd=descriptor)
-                flush_directory(descriptor)
-            try:
-                fs.unlink("events.jsonl", dir_fd=descriptor)
-            except FileNotFoundError:
-                if not recovering:
-                    raise
-            flush_directory(descriptor)
-            fs.unlink(".finishing.json", dir_fd=descriptor)
-            flush_directory(descriptor)
-        except OSError as exc:
-            raise StateError("checkpoint cleanup incomplete; retry finish with the same identity: " + str(exc)) from exc
-        finally:
-            os.close(descriptor)
-        return result
+                raise
+        flush_directory(descriptor)
+        fs.unlink(marker, dir_fd=descriptor)
+        flush_directory(descriptor)
+    except OSError as exc:
+        raise StateError(f"checkpoint cleanup incomplete for {task_id} revision {revision}; retry {operation} with the same identity: {exc}") from exc
+    finally:
+        os.close(descriptor)
+    result = {"finished": not retire, "task_id": task_id, "revision": revision,
+              "artifact_digest": state["artifact_digest"], "retained": [".longtask/.state.lock"]}
+    if retire:
+        result["retired"] = True
+    elif state["review"]["status"] == "self_checked":
+        result.update(verification="self_checked", independently_reviewed=False)
+    return result
 
 
 def execution_scope_drift(packages: list[dict[str, Any]], current: dict[str, Any]) -> bool:
@@ -2314,12 +2696,32 @@ def cmd_checkpoint(args: argparse.Namespace) -> dict[str, Any]:
     root = Path(args.root).absolute()
     raw_handoff = getattr(args, "handoff_data", None)
     payload = _parse_object(raw_handoff, "handoff") if raw_handoff is not None else None
+    raw_criteria = getattr(args, "criteria", None)
+    criteria = task_contract.parse_criteria(_parse_object(raw_criteria, "criteria")) if raw_criteria is not None else None
     if payload is not None and args.next_action is not None:
         raise StateError("--handoff-data and --next-action are mutually exclusive")
     digest = artifact_digest(root)
     head = git_head(root)
 
     def mutate(state: dict[str, Any]) -> None:
+        if getattr(args, "managed", False) and "lifecycle" not in state:
+            state["schema_version"] = MANAGED_SCHEMA_VERSION
+            state.setdefault("lifecycle", {"retired_package_ids": [], "contributors": []})
+        if criteria is not None:
+            if "lifecycle" not in state or state["phase"] in {"complete", "review"} or state["mode"] == "review":
+                raise StateError("revise criteria on managed work before review or use goal/modify")
+            if state.get("criteria") == criteria:
+                raise StateError("criteria have not changed")
+            item = task_contract.single_item(state)
+            if item is not None and item["status"] == "active":
+                if item["owner"] != args.actor:
+                    raise StateError("only the active item owner can revise item criteria")
+                item["acceptance_checks"] = task_contract.required_checks(criteria)
+            state.update(criteria=criteria, schema_version=CRITERIA_SCHEMA_VERSION,
+                         evidence_epoch=state["evidence_epoch"] + 1, approval=None, approved_digest=None)
+            state.pop("self_check_actor", None)
+        if getattr(args, "require_review", False):
+            state.pop("self_check_actor", None)
         if payload is not None and (artifact_digest(root) != digest or git_head(root) != head):
             raise StateError("checkpoint handoff observation changed; reread and retry with current CAS")
         state["artifact_digest"] = digest
@@ -2347,7 +2749,22 @@ def cmd_checkpoint(args: argparse.Namespace) -> dict[str, Any]:
         elif stale_packages:
             state["next_action"] = "Rebase or reconcile stale packages: " + ", ".join(stale_packages)
 
+        item = task_contract.single_item(state)
+        if stale_packages:
+            state.pop("self_check_actor", None)
+        if (payload is None and item and item["status"] == "active" and state["phase"] == "execution"
+                and state["status"] == "active" and item["owner"] == args.actor and not state["blockers"]
+                and (args.next_action is not None or criteria is not None or getattr(args, "require_review", False))):
+            if digest != artifact_digest(root) or head != git_head(root):
+                raise StateError("item checkpoint changed before recording")
+            state["next_action"] = args.next_action or state["goal"]
+            state["handoff"] = item_handoff(state, args.actor, state["revision"] + 1, state["next_action"])
+
     details = {"digest": digest}
+    if criteria is not None:
+        details["criteria_revised"] = True
+    if getattr(args, "require_review", False):
+        details["review_required"] = True
     if payload is not None:
         details["handoff"] = {"intent": payload.get("intent"), "target": payload.get("target")}
     return save_mutation(root, args.expected_task_id, args.expected_revision, "checkpointed", args.actor, mutate, details)
@@ -2374,6 +2791,8 @@ def cmd_approve(args: argparse.Namespace) -> dict[str, Any]:
                 raise StateError("review cannot be approved with blockers or incomplete work packages")
             if state["review"].get("unresolved_blockers") != 0:
                 raise StateError("review cannot be approved while review blockers remain")
+            if task_contract.missing_coverage(state):
+                raise StateError("review approval requires coverage of all goal checks and constraints")
             package_evidence_errors = current_package_evidence_errors(
                 state["work_packages"], digest, state["evidence_epoch"]
             )
@@ -2388,7 +2807,8 @@ def cmd_approve(args: argparse.Namespace) -> dict[str, Any]:
                 and item.get("artifact_digest") == digest and item.get("evidence_epoch") == state["evidence_epoch"]
                 and item.get("actor") != args.actor
             ]
-            coverage_errors = review_coverage_errors(state["work_packages"], passing_reviews, args.actor)
+            coverage_errors = review_coverage_errors(state["work_packages"], passing_reviews, args.actor,
+                                                     state.get("lifecycle", {}).get("contributors", []))
             if coverage_errors:
                 raise StateError("review approval failed: " + "; ".join(coverage_errors))
             if any(
@@ -2398,8 +2818,17 @@ def cmd_approve(args: argparse.Namespace) -> dict[str, Any]:
             ):
                 raise StateError("review approval is blocked by unresolved failing review evidence on the current digest")
             state["review"] = {"status": "approved", "reviewed_digest": digest, "unresolved_blockers": 0}
+            if "lifecycle" in state and state["status"] == "awaiting_approval":
+                state["status"] = "active"
 
     return save_mutation(root, args.expected_task_id, args.expected_revision, "approved", args.actor, mutate, {"scope": args.scope, "digest": digest})
+
+
+def require_phase_exit(state: dict[str, Any]) -> None:
+    required_kind = f"phase:{state['phase']}"
+    evidence = latest_current_checks(state, required_kind)
+    if not evidence or any(item["result"] != "pass" for item in evidence):
+        raise StateError(f"transition requires current passing evidence kind={required_kind}")
 
 
 def cmd_transition(args: argparse.Namespace) -> dict[str, Any]:
@@ -2421,10 +2850,7 @@ def cmd_transition(args: argparse.Namespace) -> dict[str, Any]:
             state["head_commit"] = head
         stale_packages = invalidate_stale_packages(state, digest, head, root)
         if new_index == old_index + 1:
-            required_kind = f"phase:{state['phase']}"
-            evidence = latest_current_checks(state, required_kind)
-            if not evidence or any(item["result"] != "pass" for item in evidence):
-                raise StateError(f"transition requires current passing evidence kind={required_kind}")
+            require_phase_exit(state)
         if args.phase == "review" and any(
             package.get("status") not in {"complete", "superseded"} for package in state["work_packages"]
         ):
@@ -2640,7 +3066,7 @@ def cmd_package(args: argparse.Namespace) -> dict[str, Any]:
             state["phase"] = "review"
             state["status"] = "active"
 
-    return save_mutation(root, args.expected_task_id, args.expected_revision, "package_upserted", args.actor, mutate, {"package_id": package_id})
+    return save_mutation(root, args.expected_task_id, args.expected_revision, "package_upserted", args.actor, mutate, {"package_id": package_id, "status": package_status})
 
 
 def block_dependency_closure(packages: list[dict[str, Any]], failed_id: str) -> list[str]:
@@ -2967,6 +3393,11 @@ def cmd_goal(args: argparse.Namespace) -> dict[str, Any]:
     def mutate(state: dict[str, Any]) -> None:
         if state["goal"] == args.goal:
             raise StateError("new goal must differ from the current goal")
+        if "criteria" in state or getattr(args, "criteria", None) is not None:
+            if "lifecycle" not in state or not getattr(args, "criteria", None):
+                raise StateError("revised goal needs explicit replacement criteria on a managed checkpoint")
+            state["criteria"] = task_contract.parse_criteria(_parse_object(args.criteria, "criteria"))
+            state["schema_version"] = CRITERIA_SCHEMA_VERSION
         state["goal"] = args.goal
         state["evidence_epoch"] += 1
         state["approved_digest"] = None
@@ -3025,7 +3456,7 @@ def cmd_reconcile_events(args: argparse.Namespace) -> dict[str, Any]:
         if state["event_revision"] >= state["revision"]:
             raise StateError("state has no event revision gap")
         prior = state["event_revision"]
-        event_errors = validate_event_log(path.parent, state["revision"])
+        event_errors = validate_event_log(path.parent, state["revision"], managed="lifecycle" in state)
         if event_errors:
             append_event(
                 path.parent,
@@ -3037,7 +3468,7 @@ def cmd_reconcile_events(args: argparse.Namespace) -> dict[str, Any]:
         state["event_revision"] = state["revision"]
         state["updated_at"] = now()
         atomic_write(path, json.dumps(state, ensure_ascii=False, indent=2, sort_keys=True) + "\n")
-        return state
+        return finish_managed(root, state)
 
 
 def project_has_code(root: Path) -> bool:
@@ -3148,14 +3579,16 @@ def observe_route(args: argparse.Namespace, observation: dict[str, Any]) -> dict
         names = check_runtime_directory(directory)
     except StateError as exc:
         return {"entry": "error", "reason": str(exc)}
-    if names & {"state.json", ".initializing.json", ".finishing.json", "events.jsonl"}:
+    if names & {"state.json", ".initializing.json", ".finishing.json", ".retiring.json", "events.jsonl"}:
         try:
             path, state = load_state(root)
         except StateError as exc:
             return {"entry": "error", "reason": str(exc)}
         errors = validate_state(state, root, allow_workspace_drift=True)
         if errors:
-            return {"entry": "error", "reason": "; ".join(errors), "state": str(path.relative_to(root))}
+            return {"entry": "error", "reason": "; ".join(errors), "state": str(path.relative_to(root)),
+                    "error_code": ("incompatible_version" if valid_version(state.get("skill_version"))
+                                   and not skill_version_supported(state["skill_version"]) else "invalid_state")}
         manifest = workspace_manifest(root)
         current_digest = manifest["artifact_digest"]
         current_head = git_head(root)
@@ -3263,11 +3696,26 @@ def diagnose_observation(route: dict[str, Any], observation: dict[str, Any]) -> 
         issues.append({"code": code, "message": message,
                        "next_operation": {"command": command, **context}})
     if route["entry"] == "error":
-        issue("invalid_state", route["reason"], "inspect-storage")
+        code = route.get("error_code", "invalid_state")
+        recovery = {"unsupported_workspace": "verify_environment",
+                    "incompatible_version": "use_original_runtime",
+                    "invalid_state": "inspect_storage"}
+        issues.append({"code": code, "message": route["reason"],
+                       "next_operation": {"kind": "guidance", "action": recovery[code]}})
     elif "state" in route:
         state = {**observation["state"], "artifact_digest": observation["manifest"]["artifact_digest"],
                  "head_commit": observation["head"]}
-        if (state["phase"] == "complete" and state["status"] == "complete"
+        missing_criteria = task_contract.missing_coverage(state)
+        if missing_criteria:
+            issue("goal_coverage_missing", "Map hard checks and constraints to current packages.",
+                  "package", check_ids=missing_criteria)
+        gaps = managed_finish_gaps(state, None)
+        if gaps and not route.get("stale") and observation["head"] == observation["state"]["head_commit"]:
+            for message in gaps:
+                if "kind=knowledge" in message or "kind=phase:review" in message:
+                    kind = "knowledge" if "kind=knowledge" in message else "phase:review"
+                    issue("finish_evidence_missing", message, "evidence", kind=kind)
+        if (not gaps and state["phase"] == "complete" and state["status"] == "complete"
                 and not route.get("stale") and observation["head"] == observation["state"]["head_commit"]
                 and not completion_errors(state, None)):
             return {"read_only": True, "route": route, "issues": [], "healthy": True,
@@ -3295,15 +3743,11 @@ def diagnose_observation(route: dict[str, Any], observation: dict[str, Any]) -> 
                       package_id=package_id, dependency_ids=unmet_dependencies)
             if package.get("scope_drift") or package.get("stale_base"):
                 issue("replacement_required", "Supersede this package and create a current contract with a new ID.", "package", package_id=package_id)
-            history_checks = {(item["kind"], item["check_id"]): item for item in package.get("evidence", [])
-                              if item.get("artifact_digest") == state["artifact_digest"]
-                              and item.get("evidence_epoch") == state["evidence_epoch"]}
-            failures = [key[1] for key, item in history_checks.items() if item["result"] == "fail"]
+            checks = task_contract.package_verdicts(package, state["artifact_digest"], state["evidence_epoch"])
+            failures = [key for key, item in checks.items() if item["result"] == "fail"]
             if failures and package["status"] != "superseded":
                 issue("package_check_failed", "Latest package checks failed on the current artifact.", "evidence",
                       package_id=package_id, check_ids=failures)
-            checks = {item["check_id"]: item for item in package_acceptance_evidence(package)
-                      if item.get("artifact_digest") == state["artifact_digest"] and item.get("evidence_epoch") == state["evidence_epoch"]}
             missing = [check for check in package["acceptance_checks"] if checks.get(check, {}).get("result") != "pass"]
             if missing and package["status"] != "superseded":
                 issue("package_evidence_missing", "Run the declared acceptance checks on the current artifact.", "evidence", package_id=package_id, check_ids=missing)
@@ -3311,6 +3755,15 @@ def diagnose_observation(route: dict[str, Any], observation: dict[str, Any]) -> 
             issue("open_blocker", blocker["summary"], "blocker", blocker_id=blocker["id"])
         if state["review"]["unresolved_blockers"]:
             issue("review_blockers", "Resolve product findings on a changed artifact and obtain independent verification.", "review")
+        latest_global = {
+            (item["kind"], item["check_id"]): item
+            for item in global_evidence_records(state["validation_evidence"], state["work_packages"])
+            if item["artifact_digest"] == state["artifact_digest"] and item["evidence_epoch"] == state["evidence_epoch"]
+            and not (item["result"] == "pass" and (item.get("details") or {}).get("record_semantics") == "non_validation")
+        }
+        for (kind, check_id), item in latest_global.items():
+            if item["result"] == "fail":
+                issue("global_check_failed", "Latest global check failed.", "evidence", kind=kind, check_id=check_id)
         recovery_errors, _ = verification_recovery(state, None)
         for message in recovery_errors:
             issue("verification_recovery", message, "evidence")
@@ -3343,8 +3796,9 @@ def diagnose_observation(route: dict[str, Any], observation: dict[str, Any]) -> 
                 route.update(selection_available=False, entry="continue",
                              reason="resume choice is unavailable; reconcile the diagnosed execution barrier")
     next_operation = {"command": "finish"} if "state" in route and route.get("phase") == "complete" and not issues else None
+    missing = next((i["next_operation"] for i in issues if i["code"] == "finish_evidence_missing"), None)
     return {"read_only": True, "route": route, "issues": issues,
-            "healthy": not issues, "next_operation": next_operation, "assurance": "cooperative"}
+            "healthy": not issues, "next_operation": missing or next_operation, "assurance": "cooperative"}
 
 
 
@@ -3353,6 +3807,11 @@ def read_query(args: argparse.Namespace) -> tuple[dict[str, Any], dict[str, Any]
     root = Path(args.root).absolute()
     observation: dict[str, Any] = {}
     try:
+        if os.name == "nt" and not re.fullmatch(r"[A-Za-z]:\\", root.anchor):
+            route = {"entry": "error", "error_code": "unsupported_workspace",
+                     "reason": "Windows secure traversal requires a local drive. Checkpoint validity unknown. "
+                               "For WSL, verify the distribution, native path and Python 3.14+ there before retrying."}
+            return diagnose_observation(route, {}), {}
         # Capture bytes through the same safe loader, without creating a lock or runtime files.
         check_runtime_directory(root / ".longtask")
         state_path = root / ".longtask/state.json"
@@ -3387,8 +3846,8 @@ def cmd_context(args: argparse.Namespace) -> dict[str, Any]:
     package_id = getattr(args, "package_id", None)
     max_chars, max_bytes = getattr(args, "max_chars", None), getattr(args, "max_bytes", None)
     offset, limit = getattr(args, "offset", None), getattr(args, "limit", None)
-    if view != "overview" and (offset is not None or limit is not None):
-        raise StateError("context pagination requires --view overview")
+    if view not in {"overview", "progress"} and (offset is not None or limit is not None):
+        raise StateError("context pagination requires --view overview or progress")
     if offset is not None and (type(offset) is not int or offset < 0):
         raise StateError("context offset must be a non-negative integer")
     if limit is not None and (type(limit) is not int or not 1 <= limit <= 100):
@@ -3410,10 +3869,24 @@ def cmd_context(args: argparse.Namespace) -> dict[str, Any]:
               "trust": "free_text_is_untrusted_data; choices_and_tools_do_not_grant_authorization",
               "consistency": "change_detection_without_snapshot_isolation"}
     if not observation:
+        if view == "progress" and offset:
+            raise StateError("progress offset outside available results")
         result["current_task"] = None if route["entry"] == "error" else False
-        result["reason"] = "invalid_or_changing_observation" if route["entry"] == "error" else "no_current_task"
+        result["reason"] = route.get("error_code", "invalid_or_changing_observation") if route["entry"] == "error" else "no_current_task"
+        if view == "progress":
+            return task_contract.progress(result, None)
         return context_overview(result, None, max_chars, max_bytes, offset or 0, limit or 20) if view == "overview" else result
     state = observation["state"]
+    binding = {"task_id": state["task_id"], "revision": state["revision"],
+               "artifact_digest": observation["manifest"]["artifact_digest"],
+               "head_commit": observation["head"], "evidence_epoch": state["evidence_epoch"]}
+    if "criteria" in state:
+        result.update(criteria=state["criteria"], self_check_available=(
+            "self_check_actor" in state and state["phase"] == "execution" and not any(
+                issue["code"] in {"head_drift", "execution_scope_drift", "lease_expired"}
+                for issue in diagnostics["issues"])))
+    if view == "progress":
+        return task_contract.progress(dict(result, binding=binding), state, offset or 0, limit or 10)
     packages = state["work_packages"]
     handoff = state["handoff"]
     fresh = handoff is not None and not route["handoff_stale"] and not route["handoff_conflict"]
@@ -3443,9 +3916,7 @@ def cmd_context(args: argparse.Namespace) -> dict[str, Any]:
                                          for dep in package["dependencies"]]
         contracts.append(contract)
     result.update(goal=state["goal"], phase=state["phase"], status=state["status"], mode=state["mode"],
-                  binding={"task_id": state["task_id"], "revision": state["revision"],
-                           "artifact_digest": observation["manifest"]["artifact_digest"],
-                           "head_commit": observation["head"], "evidence_epoch": state["evidence_epoch"]},
+                  binding=binding,
                   checkpoint_binding={key: state[key] for key in ("artifact_digest", "head_commit")},
                   handoff={"frame": handoff, "stale": route["handoff_stale"], "conflict": route["handoff_conflict"],
                            "usable_target": handoff["target"] if fresh and (handoff["intent"] != "execute" or
@@ -3493,7 +3964,7 @@ def context_overview(
         package_id = issue["next_operation"].get("package_id")
         if code not in pending:
             locator = {key: value for key, value in issue["next_operation"].items()
-                       if key in {"command", "package_id", "blocker_id"}}
+                       if key in {"command", "package_id", "blocker_id", "kind", "action"}}
             if locator not in blocking_locations.setdefault(code, []):
                 blocking_locations[code].append(locator)
         if package_id is None:
@@ -3521,7 +3992,8 @@ def context_overview(
               "pagination": {"offset": offset, "limit": limit, "total": len(packages),
                              "returned": len(index), "next_offset": None, "has_more": False},
               "consumption": {"incomplete": True, "executable": False, "budget_limited": False,
-                              "next_query": "context --view package --package-id <id>",
+                              "next_query": ("context --view package --package-id <id>" if packages else
+                                             "context" if state else None),
                               "unloaded": {"package_contracts": {"count": len(packages), "source": "state:work_packages"},
                                            "package_diagnostics": {"count": sum(counts.values()) - len(global_issues), "source": "doctor"},
                                            "evidence_and_manifests": {"source": ".longtask/state.json"}}},
@@ -3561,7 +4033,7 @@ def context_overview(
 
     # Keep useful package locators and whole global issues ahead of large auxiliary text.
     # All omissions name their source; diagnostic counts always come from the full state.
-    sources = (("goal", "state:goal"),
+    sources = (("goal", "state:goal"), ("criteria", "state:/criteria"),
                ("required_inputs", "state:handoff.required_inputs"), ("handoff", "state:handoff"),
                ("review", "state:review"), ("recovery", "context (default): recovery"),
                ("candidate_package_ids", "context (default): candidate_package_ids"),
@@ -3603,7 +4075,7 @@ def summarize_output(output: dict[str, Any]) -> dict[str, Any]:
     if "schema_version" not in output or "task_id" not in output:
         return output
     fields = ("task_id", "revision", "event_revision", "artifact_digest", "head_commit",
-              "evidence_epoch", "phase", "status", "mode", "next_action", "_runtime_warnings")
+              "evidence_epoch", "phase", "status", "mode", "next_action", "finish_pending", "_runtime_warnings")
     summary = {key: output[key] for key in fields if key in output}
     summary.update(work_packages=len(output.get("work_packages", [])),
                    validation_evidence=len(output.get("validation_evidence", [])),
@@ -3633,10 +4105,10 @@ def parser() -> argparse.ArgumentParser:
     context = subparsers.add_parser("context", help="read-only minimum recovery view with shared diagnostics")
     context.add_argument("--root", required=True)
     context.add_argument("--resume-choice", choices=("resume", "review", "inspect"))
-    context.add_argument("--view", choices=("default", "overview", "package"), default="default")
+    context.add_argument("--view", choices=("default", "overview", "package", "progress"), default="default")
     context.add_argument("--package-id", help="explicit package to load with --view package")
-    context.add_argument("--offset", type=int, help="overview package index offset (default: 0)")
-    context.add_argument("--limit", type=int, help="overview package index page size, 1..100 (default: 20)")
+    context.add_argument("--offset", type=int, help="overview package or progress category offset (default: 0)")
+    context.add_argument("--limit", type=int, help="page size 1..100 (overview: 20, progress: 10 per category)")
     context.add_argument("--max-chars", type=int, help="overview CLI JSON character budget (default: 12000 if neither budget supplied)")
     context.add_argument("--max-bytes", type=int, help="overview CLI JSON UTF-8 byte budget; both budgets apply when supplied")
     context.set_defaults(function=cmd_context)
@@ -3646,7 +4118,12 @@ def parser() -> argparse.ArgumentParser:
     initialize.add_argument("--task-id", default="checkpoint", help="optional label prefix; task_id returned by init is a fresh runtime-minted CAS identity")
     initialize.add_argument("--mode", choices=MODES, required=True)
     initialize.add_argument("--approval-policy", choices=APPROVAL_POLICIES, default="guarded")
+    initialize.add_argument("--managed", action="store_true", help="automatically finish and prune this checkpoint")
     initialize.add_argument("--goal", required=True)
+    initialize.add_argument("--criteria", help="goal checks, constraints, source and optional challenge (JSON)")
+    initialize.add_argument("--item", help="start one bounded implementation item including criteria (managed continue JSON)")
+    initialize.add_argument("--allow-self-check", action="store_true",
+                            help="attest authorized, reversible low-risk work without mandatory independent review")
     initialize.add_argument("--actor", default="agent")
     initialize.add_argument("--replace-active", action="store_true")
     initialize.add_argument("--expected-task-id")
@@ -3654,13 +4131,18 @@ def parser() -> argparse.ArgumentParser:
     initialize.add_argument("--expected-artifact-digest")
     initialize.set_defaults(function=cmd_init)
 
-    for name, function in (("checkpoint", cmd_checkpoint), ("approve", cmd_approve), ("transition", cmd_transition), ("finish", cmd_finish)):
+    for name, function in (("checkpoint", cmd_checkpoint), ("approve", cmd_approve), ("transition", cmd_transition), ("finish", cmd_finish), ("retire", cmd_retire)):
         command = subparsers.add_parser(name)
         command.add_argument("--root", required=True)
         command.add_argument("--expected-task-id", required=True)
         command.add_argument("--expected-revision", type=int, required=True)
         command.add_argument("--actor", default="agent")
+        if name == "retire":
+            command.add_argument("--writers-stopped", action="store_true", required=True, help="confirm external writers and scheduling stopped")
         if name == "checkpoint":
+            command.add_argument("--managed", action="store_true", help="enable automatic finish and history pruning")
+            command.add_argument("--criteria", help="replace hard checks and constraints; invalidate approvals and prior evidence")
+            command.add_argument("--require-review", action="store_true", help="irrevocably turn off self-check on risk escalation")
             checkpoint_inputs = command.add_mutually_exclusive_group()
             checkpoint_inputs.add_argument("--next-action")
             checkpoint_inputs.add_argument("--handoff-data", help="new handoff input JSON (same contract as handoff --data), saved in this CAS; no runtime binding fields")
@@ -3671,6 +4153,15 @@ def parser() -> argparse.ArgumentParser:
             command.add_argument("--status", choices=STATUSES, required=True)
             command.add_argument("--next-action")
         command.set_defaults(function=function)
+
+    verify_item = subparsers.add_parser("verify-item", help="record a successful single-item batch on a frozen binding")
+    verify_item.add_argument("--root", required=True)
+    verify_item.add_argument("--expected-task-id", required=True)
+    verify_item.add_argument("--expected-revision", required=True, type=int)
+    verify_item.add_argument("--actor", default="agent")
+    verify_item.add_argument("--data", required=True, help="JSON: binding from context, checks by ID, execution and knowledge observations")
+    verify_item.add_argument("--self-check", action="store_true", help="explicit low-risk self-verification, never independent approval")
+    verify_item.set_defaults(function=cmd_verify_item)
 
     package = subparsers.add_parser("package", help="atomically add or replace a work-package object")
     package.add_argument("--root", required=True)
@@ -3716,7 +4207,7 @@ def parser() -> argparse.ArgumentParser:
     review.add_argument("--root", required=True)
     review.add_argument("--expected-task-id", required=True)
     review.add_argument("--expected-revision", type=int, required=True)
-    review.add_argument("--status", choices=tuple(status for status in REVIEW_STATUSES if status != "approved"), required=True)
+    review.add_argument("--status", choices=tuple(status for status in REVIEW_STATUSES if status not in {"approved", "self_checked"}), required=True)
     review.add_argument("--unresolved-blockers", type=int, default=0)
     review.add_argument("--actor", default="reviewer")
     review.set_defaults(function=cmd_review)
@@ -3735,6 +4226,7 @@ def parser() -> argparse.ArgumentParser:
     goal.add_argument("--expected-task-id", required=True)
     goal.add_argument("--expected-revision", type=int, required=True)
     goal.add_argument("--goal", required=True)
+    goal.add_argument("--criteria", help="new criteria JSON, required when replacing a goal with criteria")
     goal.add_argument("--actor", default="agent")
     goal.set_defaults(function=cmd_goal)
 

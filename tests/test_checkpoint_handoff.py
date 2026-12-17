@@ -172,6 +172,7 @@ class CheckpointHandoffTests(unittest.TestCase):
         child = r'''
 import importlib.util, json, os, sys
 from argparse import Namespace
+sys.path.insert(0, os.path.dirname(sys.argv[1]))
 spec = importlib.util.spec_from_file_location('runtime', sys.argv[1])
 runtime = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(runtime)

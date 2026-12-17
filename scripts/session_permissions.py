@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from collections import deque
+from datetime import datetime
 import json
 import os
 from pathlib import Path
@@ -9,9 +10,11 @@ import stat
 import time
 import uuid
 
-MAX_FILE_BYTES = 64 * 1024 * 1024
+MAX_FILE_BYTES = 256 * 1024 * 1024
 MAX_RECORD_BYTES = 2 * 1024 * 1024
+MAX_PERMISSION_RECORD_BYTES = 64 * 1024 * 1024
 MAX_SCAN_SECONDS = 5
+MAX_CONTEXT_TAIL_BYTES = 8 * 1024 * 1024
 USER_TEXT_LIMIT = 6000
 USER_MESSAGE_LIMIT = 8
 TRUNCATION_MARKER = "[truncated]"
@@ -129,14 +132,214 @@ def read_source_snapshot(path, source_thread_id, root, *, sessions_root=None,
                           include_context=include_context)
 
 
-def read_context_usage(path, source_thread_id, root, *, sessions_root=None):
-    """只返回新鲜来源的最近请求计数，不要求或输出权限/用户文本。"""
-    return _read_snapshot(path, source_thread_id, root, sessions_root=sessions_root,
-                          include_context=True, context_only=True)
+def _counter(value):
+    # Codex records signed 64-bit token counts. bool is not a token count.
+    return value if type(value) is int and 0 <= value < 2**63 else None
+
+
+class _ContextObservation:
+    """Track the latest request, never a running total or a transferable permission."""
+
+    def __init__(self, thread, root, turn_id, model, focus_marker=None):
+        self.focus_marker = focus_marker
+        self.thread, self.root = thread, str(root)
+        self.turn_id, self.model = turn_id, model
+        try:
+            self.bound = (isinstance(turn_id, str) and str(uuid.UUID(turn_id)) == turn_id
+                          and isinstance(model, str) and bool(model.strip()))
+        except ValueError:
+            self.bound = False
+        self.reset()
+
+    def reset(self):
+        self.focus_noted = False
+        self.window = self.window_time = self.pending = self.usage = self.timestamp = None
+
+    def _end_turn(self):
+        self.focus_noted = False
+        # Keep a completed token_count for the next prompt, never a provisional
+        # reading or a denominator from a different turn.
+        if self.pending is not None:
+            self.usage = None
+        self.window = self.window_time = self.pending = None
+
+    def observe(self, record):
+        kind, payload = record.get('type'), record.get('payload')
+        data = payload if isinstance(payload, dict) else {}
+        event = data.get('type') if kind == 'event_msg' else None
+        if self.focus_marker and event == 'item_completed':
+            item = data.get('item')
+            if isinstance(item, dict):
+                if item.get('type') == 'UserMessage':
+                    self.focus_noted = False
+                elif (self.bound and data.get('thread_id') == self.thread and data.get('turn_id') == self.turn_id
+                      and item.get('type') == 'AgentMessage' and item.get('phase') == 'commentary'):
+                    parts = item.get('content')
+                    if (isinstance(parts, list) and parts and isinstance(parts[0], dict)
+                            and parts[0].get('type') == 'Text' and isinstance(parts[0].get('text'), str)
+                            and parts[0]['text'].startswith(self.focus_marker)):
+                        self.focus_noted = True
+        elif event in ('user_message', 'thread_rolled_back'):
+            self.focus_noted = False
+        if event == 'task_started':
+            self._end_turn()
+            if self.bound and data.get('turn_id') == self.turn_id:
+                self.window = _counter(data.get('model_context_window'))
+                self.window_time = _context_timestamp(record.get('timestamp'))
+                if 'timestamp' in record and self.window_time is None:
+                    self.window = None
+        elif event in ('task_complete', 'turn_aborted'):
+            self._end_turn()
+        elif kind == 'compacted' or event == 'context_compacted':
+            self.reset()
+        elif kind == 'turn_context':
+            if (data.get('turn_id') != self.turn_id or data.get('model') != self.model
+                    or data.get('cwd') != self.root):
+                self._end_turn()
+        elif kind == 'token_usage_record':
+            # Codex can emit this before PostToolUse and token_count only
+            # after the hook returns. Even an invalid newer record supersedes
+            # the previous observation, so it cannot revive an older warning.
+            self.usage = self.pending = None
+            self.timestamp = _context_timestamp(record.get('timestamp'))
+            if (not self.bound or data.get('thread_id') != self.thread
+                    or data.get('session_id') != self.thread
+                    or data.get('turn_id') != self.turn_id or data.get('model') != self.model):
+                self.window = self.window_time = None
+                return
+            usage = data.get('usage')
+            self.pending = _counter(usage.get('total_tokens')) if isinstance(usage, dict) else None
+            # The window can predate a long request, but cannot come from
+            # a confirmation timestamped after that request.
+            if (self.window and self.pending is not None and self.timestamp is not None
+                    and (self.window_time is None or self.window_time <= self.timestamp)):
+                self.usage = {'lastRequestTokens': self.pending, 'modelContextWindow': self.window}
+        elif event == 'token_count':
+            timestamp = _context_timestamp(record.get('timestamp'))
+            info = data.get('info')
+            info = info if isinstance(info, dict) else {}
+            usage = info.get('last_token_usage')
+            tokens = _counter(usage.get('total_tokens')) if isinstance(usage, dict) else None
+            window = _counter(info.get('model_context_window'))
+            # A long turn can start before the bounded tail. Recover its window
+            # only from a confirmed pair for this exact turn and model.
+            if (self.pending is not None and self.pending == tokens
+                    and self.timestamp is not None and timestamp is not None
+                    and self.timestamp <= timestamp):
+                self.window, self.window_time = window, timestamp
+            elif window != self.window:
+                self.window = self.window_time = None
+            self.pending, self.timestamp = None, timestamp
+            self.usage = ({'lastRequestTokens': tokens, 'modelContextWindow': window}
+                          if tokens is not None and window else None)
+
+
+def read_context_usage(path, source_thread_id, root, *, sessions_root=None, turn_id=None, model=None, focus_marker=None):
+    """只观察来源头部及有界尾部。即时记录须绑定事件 turn_id 和 model，旧 token_count 自带窗口。"""
+    descriptor = None
+    try:
+        if (not isinstance(source_thread_id, str)
+                or str(uuid.UUID(source_thread_id)) != source_thread_id):
+            raise SourceError('permission_source_identity_mismatch')
+        root = Path(root)
+        if not root.is_absolute() or '..' in root.parts:
+            raise SourceError('permission_source_identity_mismatch')
+        if sessions_root is None:
+            sessions_root = Path(os.environ.get('CODEX_HOME', str(Path.home() / '.codex'))) / 'sessions'
+        deadline = time.monotonic() + MAX_SCAN_SECONDS
+        descriptor = _open_source(path, sessions_root)
+        before = os.fstat(descriptor)
+        if not stat.S_ISREG(before.st_mode) or before.st_nlink != 1:
+            raise SourceError('permission_source_unavailable')
+        if not before.st_size:
+            raise SourceError('permission_source_record_invalid')
+        with os.fdopen(descriptor, 'rb') as stream:
+            descriptor = None
+            raw = stream.readline(min(MAX_RECORD_BYTES + 1, before.st_size))
+            if len(raw) > MAX_RECORD_BYTES:
+                raise SourceError('permission_source_limit_exceeded')
+            if not raw.endswith(b'\n'):
+                raise SourceError('permission_source_record_invalid')
+            meta = _decode(raw)
+            payload = meta.get('payload')
+            if (meta.get('type') != 'session_meta' or not isinstance(payload, dict)
+                    or payload.get('id') != source_thread_id or payload.get('cwd') != str(root)):
+                raise SourceError('permission_source_identity_mismatch')
+            head_end = stream.tell()
+            start = max(head_end, before.st_size - MAX_CONTEXT_TAIL_BYTES)
+            skip_first = False
+            if start > head_end:
+                stream.seek(start - 1)
+                skip_first = stream.read(1) != b'\n'
+            stream.seek(start)
+            remaining = before.st_size - start
+            observation = _ContextObservation(source_thread_id, root, turn_id, model, focus_marker)
+            while remaining:
+                # Drain large image records in bounded chunks. An unobserved
+                # record invalidates both the earlier count and window binding.
+                oversized = False
+                while True:
+                    if time.monotonic() > deadline:
+                        raise SourceError('permission_source_limit_exceeded')
+                    raw = stream.readline(min(MAX_RECORD_BYTES + 1, remaining))
+                    remaining -= len(raw)
+                    if len(raw) > MAX_RECORD_BYTES:
+                        oversized = True
+                    if not raw or (not raw.endswith(b'\n') and not remaining):
+                        raise SourceError('permission_source_record_invalid')
+                    if raw.endswith(b'\n'):
+                        break
+                    oversized = True
+                if skip_first or oversized:
+                    observation.reset()
+                    skip_first = False
+                    continue
+                record = _decode(raw)
+                if record.get('type') == 'session_meta':
+                    raise SourceError('permission_source_identity_mismatch')
+                observation.observe(record)
+            after = os.fstat(stream.fileno())
+            if (after.st_nlink != 1 or after.st_size < before.st_size
+                    or (after.st_size == before.st_size
+                        and (after.st_mtime_ns, after.st_ctime_ns)
+                        != (before.st_mtime_ns, before.st_ctime_ns))):
+                raise SourceError('permission_source_unavailable')
+        if time.monotonic() > deadline:
+            raise SourceError('permission_source_limit_exceeded')
+        # Windows may keep LastWriteTime at the time the host opened the file.
+        # A fresh unrelated append must not revive an old token observation.
+        if observation.timestamp is None or not -5 <= time.time() - observation.timestamp <= 300:
+            return None
+        if focus_marker and observation.focus_noted and observation.usage:
+            return dict(observation.usage, focusNoted=True)
+        return observation.usage
+    except SourceError:
+        raise
+    except (OSError, ValueError, TypeError, UnicodeError, RuntimeError, RecursionError, AttributeError):
+        raise SourceError('permission_source_unavailable') from None
+    finally:
+        if descriptor is not None:
+            os.close(descriptor)
+
+
+def _context_timestamp(value):
+    """Only a timezone-aware host record dates this usage observation."""
+    if not isinstance(value, str) or len(value) > 64:
+        return None
+    try:
+        timestamp = datetime.fromisoformat(value)
+        return timestamp.timestamp() if timestamp.tzinfo is not None else None
+    except (ValueError, OverflowError, OSError):
+        return None
+
+
+def read_history(path, source_thread_id, root, collector):
+    """Current-thread tool only. No permission data or authority is returned."""
+    return _read_snapshot(path, source_thread_id, root, history=collector)
 
 
 def _read_snapshot(path, source_thread_id, root, *, sessions_root=None,
-                   include_user_messages=False, include_context=False, context_only=False):
+                   include_user_messages=False, include_context=False, history=None):
     descriptor = None
     try:
         try:
@@ -159,8 +362,6 @@ def _read_snapshot(path, source_thread_id, root, *, sessions_root=None,
             raise SourceError("permission_source_limit_exceeded")
         if not before.st_size:
             raise SourceError("permission_source_record_invalid")
-        if context_only and not -5 <= time.time() - before.st_mtime <= 300:
-            raise SourceError("permission_source_unavailable")
         identity_seen = False
         latest = None
         context_usage = None
@@ -172,9 +373,9 @@ def _read_snapshot(path, source_thread_id, root, *, sessions_root=None,
             while remaining:
                 if time.monotonic() > deadline:
                     raise SourceError("permission_source_limit_exceeded")
-                raw = stream.readline(min(MAX_RECORD_BYTES + 1, remaining))
+                raw = stream.readline(min(MAX_PERMISSION_RECORD_BYTES + 1, remaining))
                 remaining -= len(raw)
-                if len(raw) > MAX_RECORD_BYTES:
+                if len(raw) > MAX_PERMISSION_RECORD_BYTES:
                     raise SourceError("permission_source_limit_exceeded")
                 if not raw or not raw.endswith(b'\n'):
                     raise SourceError("permission_source_record_invalid")
@@ -188,6 +389,12 @@ def _read_snapshot(path, source_thread_id, root, *, sessions_root=None,
                     identity_seen = True
                 elif not identity_seen:
                     raise SourceError("permission_source_identity_mismatch")
+                if history is not None:
+                    if kind == 'event_msg':
+                        history.observe(payload)
+                    elif kind == 'response_item':
+                        history.observe_response(payload)
+                    continue
                 if kind == 'turn_context':
                     latest = (payload, False)
                 elif (kind == 'event_msg' and isinstance(payload, dict)
@@ -221,8 +428,8 @@ def _read_snapshot(path, source_thread_id, root, *, sessions_root=None,
             raise SourceError("permission_source_limit_exceeded")
         if not identity_seen:
             raise SourceError("permission_source_record_invalid")
-        if context_only:
-            return context_usage
+        if history is not None:
+            return history.result()
         if latest is None:
             raise SourceError("permission_source_record_invalid")
         policy = _policy(latest[0], source_thread_id, root, settings=latest[1])

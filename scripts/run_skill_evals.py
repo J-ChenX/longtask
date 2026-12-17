@@ -187,6 +187,10 @@ def validate_corpus(data: dict[str, Any]) -> tuple[list[dict[str, Any]], list[st
     return cases, errors
 
 
+# Name presence is observable; it does not imply a request to invoke the skill.
+DISCOVERY_COUNTS = ("unnamed_positives", "unnamed_misses", "named_negatives", "named_false_positives")
+
+
 def score_classifications(cases: list[dict[str, Any]], results: dict[str, Any]) -> tuple[dict[str, float | int], list[str]]:
     errors: list[str] = []
     raw_results = results.get("results")
@@ -203,6 +207,7 @@ def score_classifications(cases: list[dict[str, Any]], results: dict[str, Any]) 
     expected_ids = {case["id"] for case in cases}
     for case_id in by_id.keys() - expected_ids:
         errors.append(f"unexpected result: {case_id}")
+    groups = dict.fromkeys(DISCOVERY_COUNTS, 0)
     true_positive = false_positive = false_negative = route_correct = routed = 0
     for case in cases:
         result = by_id.get(case["id"])
@@ -227,6 +232,13 @@ def score_classifications(cases: list[dict[str, Any]], results: dict[str, Any]) 
             errors.append(f"{case['id']}: selected result must provide an entry")
             continue
         expected = case["should_trigger"]
+        named = PUBLIC_SKILL in case.get("prompt", "").casefold()
+        if expected and not named:
+            groups["unnamed_positives"] += 1
+            groups["unnamed_misses"] += int(not selected)
+        elif not expected and named:
+            groups["named_negatives"] += 1
+            groups["named_false_positives"] += int(selected)
         true_positive += int(selected and expected)
         false_positive += int(selected and not expected)
         false_negative += int(not selected and expected)
@@ -237,6 +249,7 @@ def score_classifications(cases: list[dict[str, Any]], results: dict[str, Any]) 
     recall = true_positive / (true_positive + false_negative) if true_positive + false_negative else 0.0
     routing_accuracy = route_correct / routed if routed else 0.0
     metrics: dict[str, float | int] = {
+        **groups,
         "cases": len(cases),
         "routed_positives": routed,
         "correctly_routed_positives": route_correct,
@@ -256,7 +269,7 @@ def score(cases: list[dict[str, Any]], results: dict[str, Any]) -> tuple[dict[st
     runs = results.get("repeat_runs")
     if not isinstance(runs, list) or not runs:
         return {}, ["trace_backed scoring requires actual repeat_runs"]
-    totals = dict.fromkeys(("cases", "true_positive", "false_positive", "false_negative",
+    totals = dict.fromkeys((*DISCOVERY_COUNTS, "cases", "true_positive", "false_positive", "false_negative",
                            "routed_positives", "correctly_routed_positives"), 0)
     errors: list[str] = []
     for index, run in enumerate(runs):

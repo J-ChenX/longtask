@@ -2,6 +2,51 @@
   "schema_version": 1,
   "cases": [
     {
+      "id": "self_check_retains_constraints_and_never_claims_independent_approval",
+      "test": "test_self_check_retains_constraints_and_never_claims_independent_approval",
+      "suite": "tests.test_task_contract.TaskContractTests"
+    },
+    {
+      "id": "single_item_defaults_to_strict_and_requires_independent_evidence",
+      "test": "test_single_item_defaults_to_strict_and_requires_independent_evidence",
+      "suite": "tests.test_task_contract.TaskContractTests"
+    },
+    {
+      "id": "no_self_check_on_missing_observations_drift_or_transferred_evidence",
+      "test": "test_no_self_check_on_missing_observations_drift_or_transferred_evidence",
+      "suite": "tests.test_task_contract.TaskContractTests"
+    },
+    {
+      "id": "risk_and_remapping_cannot_reenable_self_check",
+      "test": "test_risk_and_remapping_cannot_reenable_self_check",
+      "suite": "tests.test_task_contract.TaskContractTests"
+    },
+    {
+      "id": "progress_revokes_stale_success_and_retains_last_user_correction",
+      "test": "test_progress_revokes_stale_success_and_retains_last_user_correction",
+      "suite": "tests.test_task_contract.TaskContractTests"
+    },
+    {
+      "id": "no_empty_or_incompatible_package_navigation",
+      "test": "test_no_empty_or_incompatible_package_navigation",
+      "suite": "tests.test_task_contract.TaskContractTests"
+    },
+    {
+      "id": "same_thread_focus_and_source_recall",
+      "test": "test_prepare_recover_and_recall_same_thread",
+      "suite": "tests.test_compact_focus.CompactFocusTests"
+    },
+    {
+      "id": "managed_checkpoint_churn_and_blocker_recovery",
+      "test": "test_managed_churn_preserves_real_blockers_and_bounds_package_history",
+      "suite": "tests.test_longtask_state.LongtaskStateTests"
+    },
+    {
+      "id": "managed_checkpoint_final_approval",
+      "test": "test_managed_final_approval_finishes_without_another_command",
+      "suite": "tests.test_longtask_state.LongtaskStateTests"
+    },
+    {
       "id": "selected_knowledge_checkpoint_and_drift",
       "test": "test_selected_knowledge_survives_save_and_rejects_later_drift"
     },
@@ -311,6 +356,56 @@
       "id": "global_context_early_warning",
       "test": "test_early_warning_uses_last_request_ratio_and_never_dispatches",
       "suite": "tests.test_precompact_handoff.HandoffTests"
+    },
+    {
+      "id": "same_turn_focus_dedup",
+      "test": "test_public_note_suppresses_only_bound_tool_repeats_until_user_changes_direction",
+      "suite": "tests.test_compact_focus.CompactFocusTests"
+    },
+    {
+      "id": "review_escalation_precedes_pending_self_cleanup",
+      "test": "test_review_escalation_precedes_pending_self_cleanup",
+      "suite": "tests.test_task_contract.TaskContractTests"
+    },
+    {
+      "id": "drift_before_cleanup_reopens_self_check_without_approval",
+      "test": "test_drift_before_cleanup_reopens_self_check_without_approval",
+      "suite": "tests.test_task_contract.TaskContractTests"
+    },
+    {
+      "id": "review_escalation_does_not_silently_finish_after_marker",
+      "test": "test_review_escalation_does_not_silently_finish_after_marker",
+      "suite": "tests.test_task_contract.TaskContractTests"
+    },
+    {
+      "id": "batch_cannot_mask_a_failing_phase_exit",
+      "test": "test_batch_cannot_mask_a_failing_phase_exit",
+      "suite": "tests.test_task_contract.TaskContractTests"
+    },
+    {
+      "id": "batch_cannot_cover_a_failed_check_with_another_kind",
+      "test": "test_batch_cannot_cover_a_failed_check_with_another_kind",
+      "suite": "tests.test_task_contract.TaskContractTests"
+    },
+    {
+      "id": "discovery_never_counts_as_package_or_phase_validation",
+      "test": "test_discovery_never_counts_as_package_or_phase_validation",
+      "suite": "tests.test_task_contract.TaskContractTests"
+    },
+    {
+      "id": "progress_pagination_keeps_check_identity_and_full_evidence_locator",
+      "test": "test_progress_pagination_keeps_check_identity_and_full_evidence_locator",
+      "suite": "tests.test_task_contract.TaskContractTests"
+    },
+    {
+      "id": "unmapped_hard_requirement_blocks_strict_approval",
+      "test": "test_unmapped_hard_requirement_blocks_strict_approval",
+      "suite": "tests.test_task_contract.TaskContractTests"
+    },
+    {
+      "id": "batch_preserves_independent_retry",
+      "test": "test_batch_preserves_matching_independent_recovery_through_finish",
+      "suite": "tests.test_task_contract.TaskContractTests"
     }
   ]
 }

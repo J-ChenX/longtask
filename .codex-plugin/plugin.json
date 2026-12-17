@@ -1,6 +1,6 @@
 {
   "name": "longtask",
-  "version": "4.6.2",
+  "version": "5.0.0",
   "description": "面向 Codex 的长任务编排与会话连续性增强插件",
   "author": {
     "name": "Nix Jiang",
@@ -20,7 +20,7 @@
   "hooks": "./hooks/hooks.json",
   "interface": {
     "displayName": "Longtask",
-    "shortDescription": "长任务编排、会话连续性与核验交付",
+    "shortDescription": "跨会话继续编码任务，核对目标与验收",
     "longDescription": "以 Skill 为入口，结合状态协议、运行时工具、可选宿主集成和验证机制，支持 Codex 编码任务持续推进、跨会话恢复与核验交付。全局接续需显式启用并核验宿主能力。",
     "developerName": "Nix Jiang",
     "category": "Developer Tools",
@@ -31,7 +31,7 @@
     ],
     "websiteURL": "https://github.com/J-ChenX/longtask",
     "defaultPrompt": [
-      "用 longtask 安全规划并推进这个大型编码任务。",
+      "用 longtask 完成这项跨天工作，按需保存断点。",
       "恢复当前 longtask，并验证状态后继续。",
       "独立审查当前实现和完成证据。"
     ],

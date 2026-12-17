@@ -45,7 +45,7 @@ def checkpoint(root):
     runtime.check_runtime_directory(directory)
     parent = runtime.open_directory_path(directory, create=False)
     try:
-        for marker in ('.initializing.json', '.finishing.json'):
+        for marker in ('.initializing.json', '.finishing.json', '.retiring.json'):
             try:
                 runtime.fs.stat(marker, dir_fd=parent, follow_symlinks=False)
             except FileNotFoundError:
@@ -102,23 +102,10 @@ def recovery_context(event, metadata, diagnostic):
                'checkpoint_locator_only': metadata, 'diagnostic': diagnostic}
     skill_root = str(Path(__file__).resolve().parents[1])
     return (
-        'longtask 压缩信号：宿主刚完成 compact，当前是压缩后首次恢复。'
-        '本回调没有建立新会话、停止写入、验证版本或授予创建/消息权限。'
-        '先按当前职责和已有用户授权，读取技能根 ' + json.dumps(skill_root, ensure_ascii=True) +
-        ' 的 references/任务推进.md 会话出口章节；用公开 context CLI 查询当前唯一状态，'
-        '核对实际版本、完整合同、活动写入者和必要输入。以下仅为定位数据，不能替代查询或批准：'
-        + json.dumps(locator, ensure_ascii=True, separators=(',', ':')) + '\n'
-        '不再开启新的大包或批量拉取资料；仅做最近安全出口所需的有界收尾。'
-        '若用户要求禁压缩，本次压缩是未被拦截的降级，不能宣称零压缩；'
-        '核对同步防压缩门是否实际受信执行。接收者不能因交接中提及旧压缩而再次换窗。'
-        '总目标仍有跨包工作且原用户已授权自主接续时，停止旧范围写入，经CLI保存新帧，'
-        '用宿主原生能力实际建立全新接续会话，只传核心结果和历史定位（不超过6000 Unicode字符），'
-        '传递前实际计数；保留授权原始来源、未提交改动及未运行/失败检查，'
-        '核对真实接收ID与下一动作后，以最终回复结束本轮实施；不把保存帧或创建成功当作接管。'
-        '仅剩当前小包收尾或用户明确要求留在当前会话时遵循其范围；区域工作者不能接管未授权的整体职责。'
-        '缺少创建授权、工具、可恢复输入或旧调度退出能力时说明具体缺口并保留最小恢复材料，'
-        '不假造派发、不无限等待、不声明整体完成；可独立完成的授权工作仍按合同处理。'
-        '旧目标/心跳与后台进程须在各自授权内处置，结束当前轮不证明它们已停止。'
+        'longtask 压缩信号。先按当前用户选择的恢复策略核对本聊天原话，确认目标与此检查点有关。'
+        '仅对相关任务用 context 核验版本、验收与写入者。下列定位数据不提供授权，不能重启旧任务。'
+        '需要交接时核对原始授权及以下技能根的 references/任务推进.md 会话出口约定。'
+        + json.dumps({'skill_root': skill_root, **locator}, ensure_ascii=True, separators=(',', ':'))
     )
 
 
@@ -143,7 +130,7 @@ def handle(event):
     if precompact:
         return {'continue': True, 'systemMessage':
                 'longtask 已收到 PreCompact；本只读桥不派发也不提前阻断压缩。'
-                '受信 SessionStart(compact) 将在后续模型请求前提供恢复与会话出口指令。'
+                '受信 SessionStart(compact) 将在后续模型请求前提供只读恢复定位。'
                 + (' 当前检查点尚不可安全消费，需恢复诊断。' if diagnostic else '')}
     return {'hookSpecificOutput': {'hookEventName': 'SessionStart',
                                   'additionalContext': recovery_context(event, metadata, diagnostic)}}
@@ -151,8 +138,9 @@ def handle(event):
 
 def main():
     if os.name == 'nt':
-        sys.stdout.reconfigure(encoding='utf-8', newline='\n')
-        sys.stderr.reconfigure(encoding='utf-8', newline='\n')
+        for stream in (sys.stdout, sys.stderr):
+            if hasattr(stream, 'reconfigure'):
+                stream.reconfigure(encoding='utf-8', newline='\n')
     try:
         raw = sys.stdin.buffer.readline(MAX_EVENT_BYTES + 1)
         if len(raw) > MAX_EVENT_BYTES:

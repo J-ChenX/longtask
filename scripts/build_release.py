@@ -704,7 +704,11 @@ def write_file_at(root_fd: int, relative: str, data: bytes, mode: int) -> None:
             os.close(directory_fd)
             directory_fd = child_fd
         flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | fs.O_NOFOLLOW
-        descriptor = fs.open(parts[-1], flags, mode, dir_fd=directory_fd)
+        # Windows publication modes are metadata, not an access policy. A
+        # private parent has no inheritable ACEs; using the token default DACL
+        # here can bind files to an elevated SSH logon rather than TokenUser.
+        create_mode = 0o600 if os.name == "nt" else mode
+        descriptor = fs.open(parts[-1], flags, create_mode, dir_fd=directory_fd)
         try:
             if not stat.S_ISREG(os.fstat(descriptor).st_mode):
                 raise ReleaseError(f"extraction target is not a regular file: {relative}")

@@ -78,7 +78,7 @@ def main() -> int:
             route = invoke('route')
             if route['entry'] != 'setup':
                 raise runtime.StateError('begin requires a new project; inspect the existing checkpoint or use the appropriate entry')
-            state = invoke('init', '--mode', 'setup', '--goal', args.goal, '--approval-policy', args.approval_policy)
+            state = invoke('init', '--managed', '--mode', 'setup', '--goal', args.goal, '--approval-policy', args.approval_policy)
         else:
             _, state = runtime.load_state(root)
             errors = runtime.validate_state(state, root, allow_workspace_drift=True)

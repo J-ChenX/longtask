@@ -219,6 +219,9 @@ def record(root, task_id, revision, actor, payload, environment, handoff_data=No
         saved = cli_mutation("evidence", root, task_id, revision, actor,
                              ["--kind", "discovery", "--result", "pass", "--check-id", "discovery:" + payload["event_id"],
                               "--summary", "Discovery record " + payload["event_id"], "--details", canonical(details)])
+        if saved.get("finished"):
+            return {**saved, "command": "record", "evidence_saved": saved.get("requested_mutation_applied", True),
+                    "existing_record_reused": False, "handoff_saved": False, "handoff_requested": handoff_data is not None}
         evidence_saved = True
     result = {"command": "record", "trust": TRUST, "transactional": False,
               "evidence_saved": evidence_saved, "existing_record_reused": unchanged,
@@ -228,6 +231,8 @@ def record(root, task_id, revision, actor, payload, environment, handoff_data=No
         try:
             handoff = cli_mutation("checkpoint", root, task_id, saved["revision"], actor,
                                    ["--handoff-data", handoff_data])
+            if handoff.get("finished"):
+                return {**result, **handoff, "handoff_saved": False}
             result.update(handoff_saved=True, binding={k: handoff[k] for k in current},
                           warnings=result["warnings"] + handoff.get("_runtime_warnings", []))
         except (DiscoveryError, subprocess.TimeoutExpired, OSError) as exc:

@@ -51,7 +51,7 @@ class SourceSnapshotTests(unittest.TestCase):
 
     def write(self, *records):
         self.path.write_text(''.join(json.dumps(record, ensure_ascii=False) + '\n'
-                                     for record in (self.meta, *records)))
+                                     for record in (self.meta, *records)), encoding='utf-8')
 
     def read(self, **kwargs):
         return PERMISSIONS.read_source_snapshot(self.path, SOURCE, self.root,
@@ -191,10 +191,54 @@ class SourceSnapshotTests(unittest.TestCase):
         self.write(self.context())
         with mock.patch.object(PERMISSIONS, 'MAX_FILE_BYTES', self.path.stat().st_size - 1):
             self.assert_source_error(code='permission_source_limit_exceeded')
-        with mock.patch.object(PERMISSIONS, 'MAX_RECORD_BYTES', 30):
+        with mock.patch.object(PERMISSIONS, 'MAX_PERMISSION_RECORD_BYTES', 30):
             self.assert_source_error(code='permission_source_limit_exceeded')
         with mock.patch.object(PERMISSIONS.time, 'monotonic', side_effect=(0, 10)):
             self.assert_source_error(code='permission_source_limit_exceeded')
+
+    def test_large_image_user_record_preserves_text_and_latest_policy(self):
+        image = self.message('原始用户请求')
+        image['payload']['content'].append({'type': 'input_image', 'image_url': 'x' * (3 * 1024 * 1024)})
+        self.write(self.context(), image, self.settings(approval_policy='untrusted'))
+        result = self.read(include_user_messages=True)
+        self.assertEqual(result['start']['approvalPolicy'], 'untrusted')
+        self.assertEqual(result['userMessages'], ['原始用户请求'])
+        self.assertFalse(result['historyTruncated'])
+        for later in (self.context(permission_profile={'type': 'restricted'}),
+                      self.settings(active_permission_profile={'id': 'named'}),
+                      self.context(cwd='/other')):
+            with self.subTest(later=later):
+                self.write(self.context(), image, later)
+                self.assert_source_error()
+
+    def test_large_records_are_fully_validated_not_skipped(self):
+        self.write(self.context())
+        baseline = self.path.read_bytes()
+        padding = b'x' * (3 * 1024 * 1024)
+        for suffix in (b'{"padding":"' + padding + b'","x":1,"x":2}\n',
+                       b'{"padding":"' + padding + b'","x":NaN}\n',
+                       b'{"padding":"' + padding + b'"'):
+            with self.subTest(ending=suffix[-30:]):
+                self.path.write_bytes(baseline + suffix)
+                self.assert_source_error()
+        self.write(self.context(), self.message('x' * (3 * 1024 * 1024)))
+        record_size = max(map(len, self.path.read_bytes().splitlines(keepends=True)))
+        with mock.patch.object(PERMISSIONS, 'MAX_PERMISSION_RECORD_BYTES', record_size):
+            self.assertEqual(self.read()['start']['approvalPolicy'], 'never')
+        with mock.patch.object(PERMISSIONS, 'MAX_PERMISSION_RECORD_BYTES', record_size - 1):
+            self.assert_source_error(code='permission_source_limit_exceeded')
+
+    def test_image_history_over_old_file_limit_still_reads_latest_settings(self):
+        self.write(self.context())
+        record = json.dumps({'type': 'response_item', 'payload': {
+            'type': 'custom_tool_call_output', 'output': 'x' * (3 * 1024 * 1024)}}).encode() + b'\n'
+        with self.path.open('ab') as stream:
+            for _ in range(23):
+                stream.write(record)
+            stream.write(json.dumps(self.settings(approval_policy='on-request')).encode() + b'\n')
+        self.assertGreater(self.path.stat().st_size, 64 * 1024 * 1024)
+        self.assertLess(self.path.stat().st_size, PERMISSIONS.MAX_FILE_BYTES)
+        self.assertEqual(self.read()['start']['approvalPolicy'], 'on-request')
 
     def test_default_sessions_root_uses_codex_home(self):
         self.write(self.context())

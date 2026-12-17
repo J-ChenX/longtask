@@ -20,7 +20,7 @@ from pathlib import Path
 from urllib.parse import unquote
 
 ROOT = Path(__file__).resolve().parents[1]
-SKILL_VERSION = "4.6.2"
+SKILL_VERSION = "5.0.0"
 SKILL_NAMES = ("longtask",)
 MODE_REFERENCES = (
     "references/新建项目.md", "references/既有项目接入.md", "references/任务续接.md",
@@ -42,7 +42,10 @@ REQUIRED_FILES = (
     "release-manifest.json",
     "scripts/build_release.py",
     "scripts/longtask_state.py",
+    "scripts/task_contract.py",
     "scripts/longtask_hooks.py",
+    "scripts/compact_focus.py",
+    "tests/test_compact_focus.py",
     "scripts/run_hook.sh",
     "scripts/run_hook.ps1",
     "scripts/precompact_guard.py",
@@ -70,6 +73,7 @@ REQUIRED_FILES = (
     "evals/forward_cases.json",
     "evals/setup_cases.json",
     "tests/test_longtask_state.py",
+    "tests/test_task_contract.py",
     "tests/test_release.py",
     "tests/test_forward_workflows.py",
     "tests/test_setup_evals.py",
@@ -1396,15 +1400,21 @@ def check_metadata(errors: list[str]) -> None:
         skill_version = properties.get("skill_version", {}) if isinstance(properties, dict) else {}
         version_pattern = rf"^{re.escape(SKILL_VERSION.split('.')[0])}\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(?![\s\S])"
         version_contract = {key: value for key, value in skill_version.items() if key != "description"} if isinstance(skill_version, dict) else None
-        if schema_version.get("const") != 3 or version_contract != {"type": "string", "pattern": version_pattern}:
-            fail(errors, "state schema version compatibility does not match runtime v3")
+        if schema_version.get("enum") != [3, 4, 5] or version_contract != {"type": "string", "pattern": version_pattern}:
+            fail(errors, "state schema version compatibility does not match manual v3 / managed v4 / managed criteria v5")
         expected_required_state_keys = {
             "schema_version", "skill_version", "task_id", "mode", "approval_policy", "phase", "status",
             "revision", "event_revision", "evidence_epoch", "goal", "base_commit", "head_commit", "artifact_digest", "approved_digest",
             "approval", "review", "work_packages", "validation_evidence", "blockers", "resolved_blockers",
             "handoff", "next_action", "updated_at",
         }
-        expected_state_keys = expected_required_state_keys
+        expected_state_keys = expected_required_state_keys | {"lifecycle", "criteria", "self_check_actor"}
+        criteria = properties.get("criteria", {}) if isinstance(properties, dict) else {}
+        if (criteria.get("additionalProperties") is not False
+                or set(criteria.get("required", [])) != {"checks", "constraints", "challenge", "source", "supersedes"}
+                or criteria.get("properties", {}).get("checks", {}).get("minItems") != 1
+                or properties.get("self_check_actor") != {"$ref": "#/$defs/actor"}):
+            fail(errors, "state schema does not bind goal coverage and self-check actor")
         if schema.get("additionalProperties") is not False:
             fail(errors, "state schema must reject unknown top-level properties")
         if set(schema.get("required", [])) != expected_required_state_keys:

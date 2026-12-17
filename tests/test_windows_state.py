@@ -389,10 +389,10 @@ class WindowsStateTests(unittest.TestCase):
         before = (self.root / ".longtask/state.json").read_bytes()
         self.assertIn("stale revision", self.checkpoint(initial, ok=False)["error"])
         self.assertEqual((self.root / ".longtask/state.json").read_bytes(), before)
-        current["skill_version"] = "4.0.0"
+        current["skill_version"] = "5.1.0"
         state.atomic_write(self.root / ".longtask/state.json", json.dumps(current))
         self.assertEqual(self.cli("context")["binding"]["revision"], 1)
-        self.assertEqual(self.checkpoint(current)["skill_version"], "4.0.0")
+        self.assertEqual(self.checkpoint(current)["skill_version"], "5.1.0")
 
     def test_cli_json_is_utf8_with_ansi_python_defaults(self):
         goal = "中文 é 🐾"

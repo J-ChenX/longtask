@@ -78,6 +78,20 @@ class SkillEvalTests(unittest.TestCase):
         self.assertEqual(metrics["invocation_precision"], 0.5)
         self.assertEqual(metrics["entry_accuracy_on_selected_positives"], 0.0)
 
+    def test_scores_unnamed_misses_and_mentioned_negatives_across_runs(self) -> None:
+        cases = [
+            {"id": "resume", "prompt": "接着前天的断点", "should_trigger": True, "expected_entry": "continue"},
+            {"id": "talk", "prompt": "翻译 Longtask 简介", "should_trigger": False, "expected_entry": None},
+        ]
+        wrong = {"results": [{"id": "resume", "selected": False, "skill": None, "entry": None},
+                             {"id": "talk", "selected": True, "skill": "longtask", "entry": "setup"}]}
+        right = {"results": [{"id": "resume", "selected": True, "skill": "longtask", "entry": "continue"},
+                             {"id": "talk", "selected": False, "skill": None, "entry": None}]}
+        metrics, errors = EVALS.score(cases, {"evaluation": {"assurance": "trace_backed"},
+                                             "repeat_runs": [wrong, right]})
+        self.assertFalse(errors)
+        self.assertEqual([metrics[k] for k in EVALS.DISCOVERY_COUNTS], [2, 1, 2, 1])
+
     def test_scoring_rejects_entry_when_not_selected(self) -> None:
         cases = [{"id": "negative", "should_trigger": False, "expected_entry": None}]
         metrics, errors = EVALS.score(

@@ -261,6 +261,12 @@ class Sessions:
                                          if permission_source_thread is not None else None)
         self.uncertain_messages = set()
 
+    def release_connection(self):
+        """每次 MCP 操作独占连接；保留进程级未知写入闩，不重放 RPC。"""
+        previous = self.proxy
+        self.proxy = Proxy(previous.codex, previous.root, socket=previous.socket)
+        previous.close()
+
     def source_snapshot(self, include_user_messages=False):
         """只采用用户绑定主窗口的宿主元数据；工具调用不能选择高权限来源。"""
         identity = self.permission_source_thread
@@ -365,31 +371,51 @@ class Sessions:
             raise AdapterError("invalid_host_response")
         if observed.get("id") != identity or observed.get("cwd") != str(root):
             raise AdapterError("thread_outside_configured_workspace")
-        result = self.proxy.rpc("thread/read", {"threadId": identity, "includeTurns": True},
+        result = self.proxy.rpc("thread/turns/list", {
+            "threadId": identity, "limit": 1, "sortDirection": "desc", "itemsView": "notLoaded"},
                                 max(.01, deadline - time.monotonic()))
-        thread = result.get("thread")
-        if not isinstance(thread, dict):
+        turns = result.get("data")
+        if (not isinstance(turns, list) or len(turns) > 1
+                or any(not isinstance(turn, dict) for turn in turns)):
             raise AdapterError("invalid_host_response")
-        if thread.get("id") != identity or thread.get("cwd") != str(root):
-            raise AdapterError("thread_outside_configured_workspace")
-        turns = thread.get("turns")
-        if not isinstance(turns, list) or any(not isinstance(turn, dict) for turn in turns):
-            raise AdapterError("invalid_host_response")
-        turn = turns[-1] if turns else {}
+        turn = turns[0] if turns else {}
         if turns and (not isinstance(turn.get("id"), str) or not isinstance(turn.get("status"), str)):
             raise AdapterError("invalid_host_response")
-        items = turn.get("items", [])
-        if not isinstance(items, list) or any(not isinstance(item, dict) for item in items):
-            raise AdapterError("invalid_host_response")
-        status = thread.get("status")
+        text, truncated, cursor = "", False, None
+        # Never hydrate image-bearing history. At most eight individual items
+        # from the latest turn are inspected; omitted history remains explicit.
+        for _ in range(8 if turns else 0):
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise AdapterError("snapshot_budget_exhausted")
+            page = self.proxy.rpc("thread/items/list", {
+                "threadId": identity, "turnId": turn["id"], "limit": 1,
+                "sortDirection": "desc", **({"cursor": cursor} if cursor else {})}, remaining)
+            rows = page.get("data")
+            next_cursor = page.get("nextCursor")
+            if (not isinstance(rows, list) or len(rows) > 1
+                    or (next_cursor is not None and (not isinstance(next_cursor, str) or not next_cursor
+                                                   or next_cursor == cursor))):
+                raise AdapterError("invalid_host_response")
+            for row in rows:
+                if (not isinstance(row, dict) or row.get("turnId") != turn["id"]
+                        or not isinstance(row.get("item"), dict)):
+                    raise AdapterError("invalid_host_response")
+                item = row["item"]
+                if item.get("type") == "agentMessage":
+                    if not isinstance(item.get("text"), str):
+                        raise AdapterError("invalid_host_response")
+                    text = item["text"]
+            truncated = next_cursor is not None
+            if text or not next_cursor:
+                break
+            cursor = next_cursor
+        status = observed.get("status")
         if not isinstance(status, dict) or not isinstance(status.get("type"), str):
             raise AdapterError("invalid_host_response")
-        messages = [item.get("text", "") for item in items
-                    if item.get("type") == "agentMessage" and isinstance(item.get("text"), str)]
-        text = "\n".join(messages)
         return {"threadId": identity, "cwd": str(root), "status": {"type": status["type"]},
                 "turnId": turn.get("id"), "turnStatus": turn.get("status"),
-                "latestAssistantText": text[-PROMPT_LIMIT:], "textTruncated": len(text) > PROMPT_LIMIT,
+                "latestAssistantText": text[-PROMPT_LIMIT:], "textTruncated": truncated or len(text) > PROMPT_LIMIT,
                 "assurance": "observed_snapshot_not_takeover_approval"}
 
     def create(self, prompt, title, *, workspace=None):
@@ -591,6 +617,8 @@ def serve(sessions, source, sink):
                                 "isError": result.get("status") == "unknown"}
                 except AdapterError as exc:
                     response = {"content": [{"type": "text", "text": str(exc)}], "isError": True}
+                finally:
+                    sessions.release_connection()
             else:
                 raise AdapterError("method_unavailable")
             output = {"jsonrpc": "2.0", "id": request_id, "result": response}
@@ -621,19 +649,20 @@ def main():
         except AdapterError:
             parser.error("permission-source-thread 必须是规范UUID")
     proxy = Proxy(args.codex, root)
+    sessions = None
     try:
         if args.probe:
             proxy.connect()
             print(json.dumps({"status": "connected", "cwd": str(root),
                               "assurance": "handshake_only_no_creation_or_takeover"}))
         else:
-            serve(Sessions(root, proxy, args.allow_worktrees, args.permission_source_thread),
-                  sys.stdin.buffer, sys.stdout.buffer)
+            sessions = Sessions(root, proxy, args.allow_worktrees, args.permission_source_thread)
+            serve(sessions, sys.stdin.buffer, sys.stdout.buffer)
     except (AdapterError, OSError):
         print(json.dumps({"error": "existing_daemon_unavailable"}), file=sys.stderr)
         return 1
     finally:
-        proxy.close()
+        (sessions.proxy if sessions else proxy).close()
     return 0
 
 

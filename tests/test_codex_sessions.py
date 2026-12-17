@@ -65,6 +65,9 @@ while True:
  if method == 'thread/start' and mode=='lost-create': sys.exit(0)
  if method == 'turn/start' and mode=='lost-turn': sys.exit(0)
  if method == 'turn/steer' and mode=='active-lost-steer': sys.exit(0)
+ if method == 'thread/turns/list' and mode=='oversized-read-once' and not (root/'fault-emitted').exists():
+  (root/'fault-emitted').touch()
+  frame(b'x'*(2*1024*1024+1));sys.exit(0)
  if mode=='no-daemon': sys.exit(0)
  if method=='initialize': result={{'serverInfo':{{'version':'fixture'}}}}
  elif method=='thread/start':
@@ -76,6 +79,11 @@ while True:
  elif method=='thread/name/set': result={{}}
  elif method=='turn/start': result={{'turn':{{'id':'turn-fixture','status':'inProgress'}}}}
  elif method=='turn/steer': result={{'turnId':'wrong-turn' if mode=='active-wrong-steer' else 'turn-fixture'}}
+ elif method=='thread/turns/list':
+  assert m['params']['itemsView']=='notLoaded' and m['params']['limit']==1
+  result={{'data':[{{'id':'turn-fixture','status':'inProgress' if mode.startswith('active') or mode=='inconsistent' else 'completed','items':[]}}]}}
+ elif method=='thread/items/list':
+  result={{'data':[{{'turnId':'turn-fixture','item':{{'type':'agentMessage','text':'baseline checked; implementing next slice'}}}}],'nextCursor':None}}
  elif method=='thread/read':
   read_cwd=str(root) if m['params']['threadId']==source_id else thread_cwd
   result={{'thread':{{'id':m['params']['threadId'],'cwd':'/outside' if mode=='outside' else read_cwd,
@@ -97,6 +105,7 @@ while True:
 '''
 
 
+@unittest.skipIf(os.name == 'nt', 'The optional session adapter uses POSIX transport; Windows uses native host tools.')
 class SessionsTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
@@ -109,6 +118,8 @@ class SessionsTests(unittest.TestCase):
 
     def tearDown(self):
         self.proxy.close()
+        if self.sessions.proxy is not self.proxy:
+            self.sessions.proxy.close()
         self.temp.cleanup()
 
     def requests(self):
@@ -363,6 +374,37 @@ class SessionsTests(unittest.TestCase):
         starts = [row["params"] for row in self.requests() if row.get("method") == "thread/start"]
         self.assertEqual([row["approvalPolicy"] for row in starts], ["on-request", "never"])
 
+    def test_large_real_snapshot_reaches_dispatch_and_latest_restriction_blocks_creation(self):
+        context = {"type": "turn_context", "payload": {"cwd": str(self.root),
+                   "approval_policy": "on-request", "approvals_reviewer": "user",
+                   "permission_profile": {"type": "disabled"},
+                   "active_permission_profile": {"id": ":danger-full-access"},
+                   "sandbox_policy": {"type": "danger-full-access"}}}
+        records = [{"type": "session_meta", "payload": {"id": SOURCE_ID, "cwd": str(self.root)}},
+                   context, {"type": "response_item", "payload": {"type": "message", "role": "user",
+                   "content": [{"type": "input_text", "text": "bounded user request"},
+                               {"type": "input_image", "image_url": "x" * (3 * 1024 * 1024)}]}}]
+        path = self.root / "synthetic-source.jsonl"
+        path.write_text(''.join(json.dumps(row) + '\n' for row in records), encoding='utf-8')
+        reader = SESSION.read_source_snapshot
+        # Only bind the fixture sessions directory; parse actual bytes and use
+        # the production identity, policy and created-permission checks.
+        with mock.patch.object(SESSION, "read_source_snapshot",
+                               side_effect=lambda *a, **kw: reader(*a, sessions_root=self.root, **kw)):
+            sessions = self.bound_sessions()
+            result = sessions.create("bounded continuation", "fixture")
+            self.assertEqual(result["status"], "dispatched")
+            self.assertEqual(result["permissionSync"], "verified_host_snapshot")
+            self.assertIn("bounded user request", sessions.source_snapshot(True)["userMessages"])
+            context['payload']['permission_profile'] = {'type': 'restricted'}
+            with path.open('a', encoding='utf-8') as stream:
+                stream.write(json.dumps(context) + '\n')
+            with self.assertRaisesRegex(SESSION.AdapterError, "permission_source_policy_unsupported"):
+                sessions.create("must not start", "fixture")
+        methods = [row.get('method') for row in self.requests()]
+        self.assertEqual(methods.count('thread/start'), 1)
+        self.assertEqual(methods.count('turn/start'), 1)
+
     def test_missing_or_different_created_permissions_never_dispatch_and_block_global_retry(self):
         snapshot = self.permission_snapshot()
         variants = []
@@ -588,6 +630,47 @@ class SessionsTests(unittest.TestCase):
                 self.assertEqual(set(tool["inputSchema"]["properties"]), {"prompt", "title", "workspace"})
         self.assertFalse(rows[3]["result"]["isError"])
         self.assertIn("error", rows[4])
+
+    def mcp_calls(self, *calls):
+        messages = [{"jsonrpc": "2.0", "id": 0, "method": "initialize",
+                     "params": {"protocolVersion": "2025-06-18"}}]
+        messages += [{"jsonrpc": "2.0", "id": i + 1, "method": "tools/call",
+                      "params": {"name": name, "arguments": args}}
+                     for i, (name, args) in enumerate(calls)]
+        sink = io.BytesIO()
+        SESSION.serve(self.sessions, io.BytesIO(('\n'.join(map(json.dumps, messages))+'\n').encode()), sink)
+        return [json.loads(line)['result'] for line in sink.getvalue().splitlines()][1:]
+
+    def test_failed_read_does_not_disable_later_mcp_creation(self):
+        (self.root / 'mode').write_text('oversized-read-once')
+        read, create = self.mcp_calls(
+            ('read_thread', {'threadId': IDENTITY}),
+            ('create_thread', {'title': 'fixture', 'prompt': 'fixture'}))
+        self.assertTrue(read['isError'])
+        self.assertFalse(create['isError'])
+        methods = [row.get('method') for row in self.requests()]
+        self.assertEqual(methods.count('thread/turns/list'), 1)
+        self.assertEqual(methods.count('thread/start'), 1)
+
+    def test_new_mcp_connection_keeps_unknown_creation_and_message_latches(self):
+        (self.root / 'mode').write_text('lost-turn')
+        first, second, message = self.mcp_calls(
+            ('create_thread', {'title': 'fixture', 'prompt': 'fixture'}),
+            ('create_thread', {'title': 'fixture', 'prompt': 'fixture'}),
+            ('send_message_to_thread', {'threadId': IDENTITY, 'message': 'fixture'}))
+        self.assertEqual(json.loads(first['content'][0]['text'])['status'], 'unknown')
+        self.assertIn('do_not_retry', second['content'][0]['text'])
+        self.assertIn('do_not_retry', message['content'][0]['text'])
+        self.assertEqual(sum(row.get('method') == 'thread/start' for row in self.requests()), 1)
+        self.assertEqual(sum(row.get('method') == 'turn/start' for row in self.requests()), 1)
+
+    def test_snapshot_uses_bounded_pages_without_full_history(self):
+        snapshot = self.sessions.read(IDENTITY)
+        self.assertIn('baseline checked', snapshot['latestAssistantText'])
+        requests = self.requests()
+        self.assertFalse(any(row.get('params', {}).get('includeTurns') for row in requests))
+        self.assertTrue(any(row.get('method') == 'thread/turns/list' for row in requests))
+        self.assertTrue(any(row.get('method') == 'thread/items/list' for row in requests))
 
     def test_invalid_mcp_types_return_protocol_errors_without_crashing(self):
         rows = [
