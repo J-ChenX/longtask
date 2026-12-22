@@ -171,14 +171,28 @@ class SourceSnapshotTests(unittest.TestCase):
         self.path.unlink()
         target = self.directory / 'target'
         target.write_bytes(real)
-        self.path.symlink_to(target)
-        self.assert_source_error()
-        self.path.unlink()
+        with self.subTest(kind='file symlink'):
+            try:
+                self.path.symlink_to(target)
+            except OSError as error:
+                if getattr(error, 'winerror', None) != 1314:
+                    raise
+                self.skipTest('Windows file symlinks require Developer Mode or a privileged token')
+            self.assert_source_error()
+            self.path.unlink()
         os.link(target, self.path)
         self.assert_source_error()
         self.path.unlink()
         nested = self.sessions / 'nested'
-        nested.symlink_to(self.directory, target_is_directory=True)
+        try:
+            nested.symlink_to(self.directory, target_is_directory=True)
+        except OSError as error:
+            if getattr(error, 'winerror', None) != 1314:
+                raise
+            # A junction still exercises ancestor reparse protection on standard Windows tokens.
+            import _winapi
+            _winapi.CreateJunction(str(self.directory), str(nested))
+            self.addCleanup(os.rmdir, nested)
         with self.assertRaises(PERMISSIONS.SourceError):
             PERMISSIONS.read_source_snapshot(nested / 'target', SOURCE, self.root,
                                               sessions_root=self.sessions)

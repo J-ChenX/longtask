@@ -1,6 +1,6 @@
 {
   "name": "longtask",
-  "version": "5.0.0",
+  "version": "5.0.3",
   "description": "面向 Codex 的长任务编排与会话连续性增强插件",
   "author": {
     "name": "Nix Jiang",

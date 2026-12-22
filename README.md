@@ -12,7 +12,7 @@ longtask 是面向个人 Codex 用户的插件，需要 **Python 3.14+**。当�
 [快速开始](#快速开始) · [安装](#安装完整插件) · [5.0.0 更新](#500-更新) · [进度与恢复](#进度与恢复) · [会话接续](#会话接续) · [多对话协作](#多对话协作系统) · [文档导航](#文档导航)
 
 > [!IMPORTANT]
-> **从 4.x 升级前，请先检查每个工作区的未完成任务。** 5.x 无法恢复 4.x 检查点。请用原版本完成旧任务，或在明确决定放弃后按原版本支持的方式退役。旧任务还在运行时，可在隔离工作区试用 5.0.0。详见[升级与回退](#兼容性与验证边界)。
+> **从 4.x 升级前，请先检查每个工作区的未完成任务。** 5.x 无法恢复 4.x 检查点。请用原版本完成旧任务，或在明确决定放弃后按原版本支持的方式退役。旧任务还在运行时，可在隔离工作区试用 5.0.3。详见[升级与回退](#兼容性与验证边界)。
 
 ## 快速开始
 
@@ -47,8 +47,8 @@ python3 scripts/demo_workflow.py --scenario single
 1. 从 [GitHub Releases](https://github.com/J-ChenX/longtask/releases) 获取对应版本的 ZIP 和校验文件，按[归档验证与提取步骤](references/发布与恢复.md#发布闭包)核对可信 SHA-256。也可以在刚才克隆的仓库根目录自行构建并验证。
 
    ```bash
-   python3 scripts/build_release.py build --root . --output dist/longtask-5.0.0.zip
-   python3 scripts/build_release.py verify --root . --archive dist/longtask-5.0.0.zip
+   python3 scripts/build_release.py build --root . --output dist/longtask-5.0.3.zip
+   python3 scripts/build_release.py verify --root . --archive dist/longtask-5.0.3.zip
    ```
 
 2. 按[安装指南](references/发布与恢复.md#个人-codex-安装)把验证并提取后的完整目录放到 `~/plugins/longtask`，再将 [longtask 条目](references/personal-marketplace.json) 合入个人插件市场。首次安装执行以下命令，升级时按指南清理旧缓存。
@@ -70,7 +70,7 @@ python3 scripts/demo_workflow.py --scenario single
 | 单项验证 | 方案已定，责任人和改动范围明确 | 用 `verify-item` 提交当前版本的验证结果，默认进入独立审查 |
 | 低风险单项自验 | 用户或仓库明确允许，且符合[全部自验条件](references/状态协议.md#单项执行与自验) | 创建时用 `--allow-self-check` 启用，验证时用 `--self-check` 确认。交付时注明“自验通过，未独立审查” |
 
-验收条件变更、交接或验证失败等情况会使自验资格失效。高风险工作、要求独立审查的任务和正式发布不能走自验流程。各版本差异见[版本说明](版本说明.md#500)。
+验收条件变更、交接或验证失败等情况会使自验资格失效。高风险工作、要求独立审查的任务和正式发布不能走自验流程。各版本差异见[版本说明](版本说明.md#503)。
 
 ## 进度与恢复
 
@@ -102,7 +102,7 @@ python3 "$HOME/plugins/longtask/scripts/longtask_state.py" context --root "$PWD"
 | 你希望如何继续 | 需要开启的能力 | 边界 |
 |---|---|---|
 | 压缩后自动提示已有任务的检查点位置 | 插件随附的[压缩信号桥](references/平台适配器.md#内置压缩信号桥)需启用并受信 | 压缩后提供只读检查点定位，不读取聊天历史或创建新窗口 |
-| 压缩后留在同一聊天并核对用户原话 | 单独配置[同窗压缩与关注恢复](references/全局接续.md#同窗压缩与关注恢复) | 模型根据最近的目标和纠正判断重点，实际压缩后回查同一聊天。此模式与禁压缩换窗互斥 |
+| 压缩后留在同一聊天并核对用户原话 | 单独配置[同窗压缩与关注恢复](references/全局接续.md#同窗压缩与关注恢复) | 压缩准备时列出重点保留、可以丢弃和待核实的内容，压缩后回查同一聊天并说明依据。与禁压缩换窗互斥 |
 | 希望压缩前把工作交给新窗口 | 显式选择[禁压缩与换窗](references/全局接续.md#禁压缩与换窗)，核对授权与宿主能力 | 预警只提示准备交接，创建窗口后还需确认接管 |
 
 ### 压缩前窗口传递

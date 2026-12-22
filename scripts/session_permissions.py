@@ -140,7 +140,8 @@ def _counter(value):
 class _ContextObservation:
     """Track the latest request, never a running total or a transferable permission."""
 
-    def __init__(self, thread, root, turn_id, model, focus_marker=None):
+    def __init__(self, thread, root, turn_id, model, focus_marker=None, cwd_key=None):
+        self.cwd_key = cwd_key
         self.focus_marker = focus_marker
         self.thread, self.root = thread, str(root)
         self.turn_id, self.model = turn_id, model
@@ -154,6 +155,10 @@ class _ContextObservation:
     def reset(self):
         self.focus_noted = False
         self.window = self.window_time = self.pending = self.usage = self.timestamp = None
+
+    def matches_cwd(self, value):
+        # Only the same-thread observer opts in. Never relax permission or history reads.
+        return (self.cwd_key(value) if self.cwd_key else value) == self.root
 
     def _end_turn(self):
         self.focus_noted = False
@@ -194,7 +199,7 @@ class _ContextObservation:
             self.reset()
         elif kind == 'turn_context':
             if (data.get('turn_id') != self.turn_id or data.get('model') != self.model
-                    or data.get('cwd') != self.root):
+                    or not self.matches_cwd(data.get('cwd'))):
                 self._end_turn()
         elif kind == 'token_usage_record':
             # Codex can emit this before PostToolUse and token_count only
@@ -234,14 +239,15 @@ class _ContextObservation:
                           if tokens is not None and window else None)
 
 
-def read_context_usage(path, source_thread_id, root, *, sessions_root=None, turn_id=None, model=None, focus_marker=None):
+def read_context_usage(path, source_thread_id, root, *, sessions_root=None, turn_id=None, model=None,
+                       focus_marker=None, cwd_key=None):
     """只观察来源头部及有界尾部。即时记录须绑定事件 turn_id 和 model，旧 token_count 自带窗口。"""
     descriptor = None
     try:
         if (not isinstance(source_thread_id, str)
                 or str(uuid.UUID(source_thread_id)) != source_thread_id):
             raise SourceError('permission_source_identity_mismatch')
-        root = Path(root)
+        root = Path(cwd_key(root) if cwd_key else root)
         if not root.is_absolute() or '..' in root.parts:
             raise SourceError('permission_source_identity_mismatch')
         if sessions_root is None:
@@ -262,8 +268,9 @@ def read_context_usage(path, source_thread_id, root, *, sessions_root=None, turn
                 raise SourceError('permission_source_record_invalid')
             meta = _decode(raw)
             payload = meta.get('payload')
+            observation = _ContextObservation(source_thread_id, root, turn_id, model, focus_marker, cwd_key)
             if (meta.get('type') != 'session_meta' or not isinstance(payload, dict)
-                    or payload.get('id') != source_thread_id or payload.get('cwd') != str(root)):
+                    or payload.get('id') != source_thread_id or not observation.matches_cwd(payload.get('cwd'))):
                 raise SourceError('permission_source_identity_mismatch')
             head_end = stream.tell()
             start = max(head_end, before.st_size - MAX_CONTEXT_TAIL_BYTES)
@@ -273,7 +280,6 @@ def read_context_usage(path, source_thread_id, root, *, sessions_root=None, turn
                 skip_first = stream.read(1) != b'\n'
             stream.seek(start)
             remaining = before.st_size - start
-            observation = _ContextObservation(source_thread_id, root, turn_id, model, focus_marker)
             while remaining:
                 # Drain large image records in bounded chunks. An unobserved
                 # record invalidates both the earlier count and window binding.

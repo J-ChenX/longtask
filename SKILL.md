@@ -4,7 +4,7 @@ description: 跨会话接续编码任务、管理独立交付与核验总目标�
 license: MIT
 compatibility: Designed for Codex. Requires Python 3.14+; install the complete longtask plugin.
 metadata:
-  version: "5.0.0"
+  version: "5.0.3"
 ---
 
 # 长任务编排

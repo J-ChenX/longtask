@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "package": "longtask",
-  "version": "5.0.0",
+  "version": "5.0.3",
   "archive_root": "longtask",
   "files": [
     ".gitattributes",

@@ -77,16 +77,168 @@ class CompactFocusTests(unittest.TestCase):
         self.assertEqual(before, self.path.read_bytes())
         self.assertFalse((self.base / '.longtask').exists())
 
-    def test_prepare_at_first_tool_before_confirmed_count(self):
+    @unittest.skipUnless(os.name == 'nt', 'Windows resumed thread')
+    def test_resumed_windows_session_preserves_prompt_tool_and_recovery(self):
+        self.write(completed('用户原话留在本地'), tokens=602895)
+        prefix = '\\\\?\\'
+        path = prefix + str(self.path)
+        event = dict(self.event, transcript_path=path, turn_id=TURN, model='example')
+        for name in ('UserPromptSubmit', 'PostToolUse'):
+            for cwd in (str(self.base), prefix + str(self.base)):
+                with self.subTest(hook=name, cwd=cwd):
+                    result = self.invoke(raw=json.dumps(dict(event, hook_event_name=name, cwd=cwd)).encode())
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    text = json.loads(result.stdout)['hookSpecificOutput']['additionalContext']
+                    self.assertIn('602895/828400', text)
+                    self.assertIn(focus.FOCUS_MARK, text)
+                    self.assertNotIn('用户原话留在本地', text)
+        recovery = focus.notice(dict(event, hook_event_name='SessionStart', source='compact'))
+        self.assertIn(RELATIVE, recovery['hookSpecificOutput']['additionalContext'])
+        self.write(tokens=579879)
+        self.assertEqual(focus.notice(dict(event, hook_event_name='PostToolUse')), {})
+
+    @unittest.skipUnless(os.name == 'nt', 'Windows paths')
+    def test_extended_unc_only_identifies_cwd_and_cannot_redirect_the_transcript(self):
+        self.write()
+        cwd = r'\\wsl.localhost\Example\project'
+        raw = self.path.read_bytes()
+        self.path.write_bytes(raw.replace(json.dumps(str(self.base)).encode(), json.dumps(cwd).encode()))
+        prefix = '\\\\?\\'
+        event = dict(self.event, hook_event_name='PostToolUse', transcript_path=prefix + str(self.path),
+                     cwd=prefix + 'UNC' + cwd[1:])
+        self.assertIn('hookSpecificOutput', focus.notice(event))
+        for other in (event['cwd'] + '-other', event['cwd'] + '.', event['cwd'] + '\\..',
+                      prefix + 'GLOBALROOT\\Device\\Example', prefix + 'UNC\\server\\share\\project'):
+            self.assertEqual(focus.notice(dict(event, cwd=other)), {})
+        for bad in (prefix + 'UNC' + cwd[1:] + '\\' + self.path.name,
+                    prefix + 'GLOBALROOT\\' + str(self.path), prefix + str(self.path) + ':stream',
+                    prefix + str(self.path.parent) + '\\.\\' + self.path.name,
+                    prefix + str(self.path.parent) + '\\..\\17\\' + self.path.name,
+                    prefix + str(self.base.parent / self.path.name),
+                    prefix + str(self.path).replace(THREAD, TURN)):
+            with self.subTest(path=bad):
+                bad_event = dict(event, transcript_path=bad)
+                self.assertEqual(focus.notice(bad_event), {})
+                recovery = focus.notice(dict(bad_event, hook_event_name='SessionStart', source='compact'))
+                self.assertNotIn('--history', recovery['hookSpecificOutput']['additionalContext'])
+
+    @unittest.skipUnless(os.name == 'nt', 'Windows host identity')
+    def test_resumed_workdir_identity_is_symmetric_for_header_and_turn(self):
+        prefix = '\\\\?\\'
+        for plain, extended in ((str(self.base), prefix + str(self.base)),
+                                (r'\\wsl.localhost\Example\project', r'\\?\UNC\wsl.localhost\Example\project')):
+            for header, turn, event_cwd in ((extended, extended, extended), (extended, plain, plain),
+                                            (plain, extended, extended), (plain, extended, plain)):
+                with self.subTest(header=header, turn=turn, cwd=event_cwd):
+                    self.write(tokens=1)
+                    initial = self.path.read_bytes().replace(json.dumps(str(self.base)).encode(),
+                                                             json.dumps(header).encode())
+                    self.path.write_bytes(initial)
+                    self.append_request(turn)
+                    event = dict(self.event, hook_event_name='PostToolUse', turn_id=TURN, model='example',
+                                 cwd=event_cwd)
+                    self.assertIn('hookSpecificOutput', focus.notice(event))
+                    self.assertEqual(focus.notice(dict(event, cwd=event_cwd + '-other')), {})
+                    self.path.write_bytes(initial)
+                    self.append_request(turn + '-other')
+                    self.assertEqual(focus.notice(event), {})
+        self.write()
+        self.path.write_bytes(self.path.read_bytes().replace(json.dumps(str(self.base)).encode(),
+                                                             json.dumps(prefix + str(self.base)).encode()))
+        malformed = prefix + 'UNC\\?\\' + str(self.base)
+        self.assertEqual(focus.notice(dict(self.event, hook_event_name='PostToolUse', cwd=malformed)), {})
+
+    def test_shell_workdir_does_not_replace_host_workspace(self):
         self.write(tokens=1)
+        self.append_request(str(self.base))
+        separate = tempfile.TemporaryDirectory()
+        self.addCleanup(separate.cleanup)
+        tool_dir = Path(separate.name).resolve()
+        self.assertFalse(tool_dir.is_relative_to(self.base))
+        event = dict(self.event, hook_event_name='PostToolUse', turn_id=TURN, model='example',
+                     tool_name='Bash', tool_input={'command': 'echo sample'}, tool_use_id='call_one',
+                     cwd=str(tool_dir))
+        before = self.path.read_bytes()
+
+        def invoke(data, cwd=self.base):
+            result = self.invoke(raw=json.dumps(data).encode(), cwd=cwd)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            return json.loads(result.stdout).get('hookSpecificOutput', {}).get('additionalContext', '')
+
+        self.assertIn('579880/828400', invoke(event))
+        self.assertFalse(invoke(event, cwd=tool_dir))
+        patch = dict(event, tool_name='apply_patch', parent_tool_use_id='outer', workspace_cwd=str(self.base))
+        self.assertIn('579880/828400', invoke(patch))
+        self.assertFalse(invoke(patch, cwd=tool_dir))
+        # A conflicting owner must not fall back to an otherwise matching execution path.
+        conflict = dict(patch, workspace_cwd=str(tool_dir), cwd=str(self.base))
+        self.assertFalse(invoke(conflict))
+        self.assertEqual(before, self.path.read_bytes())
+
+    def test_workdir_exceptions_cannot_rebind_other_events_or_bypass_checks(self):
+        self.write()
+        event = dict(self.event, hook_event_name='PostToolUse', turn_id=TURN, model='example',
+                     tool_name='Bash', tool_input={'command': 'echo sample'}, tool_use_id='call_one',
+                     cwd=str(self.base / 'other'))
+        with mock.patch.object(os, 'getcwd', return_value=str(self.base)):
+            self.assertIn('hookSpecificOutput', focus.notice(event))
+            for change in ({'tool_name': 'read_thread'}, {'tool_name': 'apply_patch'},
+                           {'tool_target_is_remote': True}, {'session_id': TURN}, {'cwd': '../other'},
+                           {'tool_input': {'command': ''}}, {'model': ''},
+                           {'tool_input': {'workspace_cwd': str(self.base)}}, {'turn_id': 'invalid'},
+                           {'workspace_cwd': str(self.base.parent), 'parent_tool_use_id': 'outer'},
+                           {'workspace_cwd': str(self.base)}, {'tool_use_id': ''}):
+                with self.subTest(change=change):
+                    self.assertEqual(focus.notice(dict(event, **change)), {})
+            prompt = focus.notice(dict(event, hook_event_name='UserPromptSubmit'))
+            self.assertEqual(prompt['hookSpecificOutput']['additionalContext'], focus.POLICY)
+            self.write(completed(focus.FOCUS_MARK + '已记录', 'AgentMessage', phase='commentary'))
+            self.assertEqual(focus.notice(event), {})
+            self.write(age=310)
+            self.assertEqual(focus.notice(event), {})
+            self.write(tokens=579879)
+            self.assertEqual(focus.notice(event), {})
+
+    def test_history_does_not_erase_a_gap_when_later_user_text_arrives(self):
+        def response(text, turn=TURN):
+            return {'type': 'response_item', 'payload': {'type': 'message', 'role': 'user',
+                    'internal_chat_message_metadata_passthrough': {'turn_id': turn},
+                    'content': [{'type': 'input_text', 'text': text}]}}
+
+        for records, partial in (((response('进度？'),), False),
+                                 ((response('撤销'), response('进度？')), True),
+                                 ((response('撤销'),), True),
+                                 ((response('进度？', THREAD),), True)):
+            with self.subTest(records=records):
+                self.write(completed('原计划'), *records, completed('进度？'))
+                result = json.loads(self.invoke('--history', RELATIVE).stdout)
+                self.assertIs(result['partial'], partial)
+                self.assertEqual([m['text'] for m in result['userExcerpts']], ['原计划', '进度？'])
+
+        environment = response('工作区指令')
+        environment['payload']['internal_chat_message_metadata_passthrough']['content_item_kinds'] = [
+            'agents_md.instructions']
+        for first, partial in ((environment, False), (response('先暂停'), True)):
+            self.write(first, response('进度？'), completed('进度？'))
+            result = json.loads(self.invoke('--history', RELATIVE).stdout)
+            self.assertIs(result['partial'], partial)
+            self.assertEqual([m['text'] for m in result['userExcerpts']], ['进度？'])
+
+    def append_request(self, cwd=None):
         start = {'type': 'event_msg', 'payload': {'type': 'task_started',
                  'turn_id': TURN, 'model_context_window': 828400}}
         latest = {'type': 'token_usage_record', 'timestamp': datetime.now(timezone.utc).isoformat(),
                   'payload': {'thread_id': THREAD, 'session_id': THREAD, 'turn_id': TURN,
                               'model': 'example', 'usage': {'total_tokens': 579880}}}
+        contexts = [] if cwd is None else [{'type': 'turn_context',
+                    'payload': {'turn_id': TURN, 'model': 'example', 'cwd': cwd}}]
         with self.path.open('ab') as stream:
-            for record in (start, latest):
+            for record in (start, *contexts, latest):
                 stream.write(json.dumps(record).encode() + b'\n')
+
+    def test_prepare_at_first_tool_before_confirmed_count(self):
+        self.write(tokens=1)
+        self.append_request()
         event = dict(self.event, hook_event_name='PostToolUse', turn_id=TURN, model='example')
         self.assertIn(focus.FOCUS_MARK, focus.notice(event)['hookSpecificOutput']['additionalContext'])
         self.assertEqual(focus.notice(dict(event, model='other')), {})
