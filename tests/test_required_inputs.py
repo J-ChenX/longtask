@@ -1,32 +1,21 @@
 """Meaningful input consumption contracts using disposable v3 runtime fixtures."""
-import argparse
 import json
 from pathlib import Path
 import subprocess
 import sys
-import unittest
 from unittest import mock
 from urllib.parse import quote
 
-import test_longtask_state as fixtures
+if __package__:
+    from .state_fixtures import StateTestCase
+else:
+    from state_fixtures import StateTestCase
+
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
 import required_inputs as ri
 
 
-class RequiredInputsTests(unittest.TestCase):
-    setUp = fixtures.LongtaskStateTests.setUp
-    tearDown = fixtures.LongtaskStateTests.tearDown
-    run_cli = fixtures.LongtaskStateTests.run_cli
-    init = fixtures.LongtaskStateTests.init
-    mutation = fixtures.LongtaskStateTests.mutation
-    package = staticmethod(fixtures.LongtaskStateTests.package)
-
-    def write(self, path, text):
-        target = self.root / path
-        target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_text(text)
-        return target
-
+class RequiredInputsTests(StateTestCase):
     def resolve(self, refs, **kwargs):
         session = ri.Session(str(self.root))
         try:

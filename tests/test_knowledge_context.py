@@ -1,40 +1,18 @@
 """Disposable-fixture checks for bounded knowledge retrieval and trust boundaries."""
 
-import importlib.util
-import json
 import os
 from pathlib import Path
-import subprocess
-import sys
 import tempfile
 import unittest
 from unittest.mock import patch
 
-SCRIPT = Path(__file__).resolve().parents[1] / "scripts/knowledge_context.py"
-SPEC = importlib.util.spec_from_file_location("knowledge_context", SCRIPT)
-kc = importlib.util.module_from_spec(SPEC)
-SPEC.loader.exec_module(kc)
+if __package__:
+    from .knowledge_fixtures import KnowledgeTestCase, kc
+else:
+    from knowledge_fixtures import KnowledgeTestCase, kc
 
 
-class KnowledgeContextTests(unittest.TestCase):
-    def setUp(self):
-        self.temp = tempfile.TemporaryDirectory(prefix="knowledge-context-")
-        self.addCleanup(self.temp.cleanup)
-        self.root = Path(self.temp.name)
-        self.write("docs/ARCHITECTURE.md", "# 项目\n\n项目用途。\n\n## 边界\n\n本地工具。\n")
-        self.write("docs/modules/支付结算.md", "# 支付结算\n\n处理结算。\n\n## 接口\n\n中文金额。\n\n### 拒绝路径\n\n拒绝空金额。\n\n## 验收\n\n检查回溯。\n")
-
-    def write(self, path, text):
-        target = self.root / path
-        target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_text(text, encoding="utf-8")
-        return target
-
-    def workspace(self):
-        workspace = kc.Workspace(str(self.root))
-        self.addCleanup(workspace.close)
-        return workspace
-
+class KnowledgeContextTests(KnowledgeTestCase):
     def test_hardlink_alias_and_link_count_change_are_refused(self):
         target = self.root / "docs/ARCHITECTURE.md"
         workspace = self.workspace()
@@ -43,17 +21,6 @@ class KnowledgeContextTests(unittest.TestCase):
         alias.hardlink_to(target)
         self.assert_error("read_race", workspace.verify)
         self.assert_error("unsafe_path", lambda: self.workspace().read("alias.md"))
-
-    def cli(self, *args, okay=True):
-        result = subprocess.run([sys.executable, str(SCRIPT), *args, "--root", str(self.root)],
-                                text=True, capture_output=True)
-        self.assertEqual(result.returncode, 0 if okay else 2, result.stderr + result.stdout)
-        return json.loads(result.stdout)
-
-    def assert_error(self, code, action):
-        with self.assertRaises(kc.KnowledgeError) as raised:
-            action()
-        self.assertEqual(raised.exception.code, code)
 
     def test_chinese_levels_and_source_clues(self):
         result = self.cli("index", "--query", "空金额")

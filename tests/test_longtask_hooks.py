@@ -10,10 +10,11 @@ import shutil
 import unittest
 from unittest import mock
 
-try:
-    from tests import test_longtask_state as fixtures
-except ImportError:
-    import test_longtask_state as fixtures
+if __package__:
+    from .state_fixtures import StateTestCase
+else:
+    from state_fixtures import StateTestCase
+
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
 import longtask_hooks as hooks
 
@@ -85,7 +86,7 @@ class HookCommandTests(unittest.TestCase):
         self.assertIn(b'python-path', result.stderr)
 
 
-class LongtaskHookTests(unittest.TestCase):
+class LongtaskHookTests(StateTestCase):
     def invoke_guard(self, raw):
         result = subprocess.run([sys.executable, str(ROOT / 'scripts/precompact_guard.py')],
                                 input=raw, capture_output=True, timeout=2)
@@ -118,20 +119,9 @@ class LongtaskHookTests(unittest.TestCase):
                 if process.poll() is None:
                     process.kill()
 
-    setUp = fixtures.LongtaskStateTests.setUp
-    tearDown = fixtures.LongtaskStateTests.tearDown
-    init = fixtures.LongtaskStateTests.init
-    run_cli = fixtures.LongtaskStateTests.run_cli
-    mutation = fixtures.LongtaskStateTests.mutation
-    review_details = fixtures.LongtaskStateTests.review_details
-    complete_review_checkpoint = fixtures.LongtaskStateTests.complete_review_checkpoint
-
     def event(self, name='SessionStart', **fields):
         return {'hook_event_name': name, 'source': 'compact', 'trigger': 'auto',
                 'cwd': str(self.root), 'session_id': 'observed-source', 'turn_id': 'observed-turn', **fields}
-
-    def inventory(self):
-        return {str(p.relative_to(self.root)): p.read_bytes() for p in self.root.rglob('*') if p.is_file()}
 
     def invoke(self, raw):
         result = subprocess.run([sys.executable, str(ROOT / 'scripts/longtask_hooks.py')], input=raw,

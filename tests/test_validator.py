@@ -12,6 +12,7 @@ import sys
 import tempfile
 import unittest
 from contextlib import ExitStack, redirect_stderr, redirect_stdout
+from functools import cache
 from pathlib import Path
 from unittest import mock
 
@@ -34,19 +35,25 @@ RELEASE = importlib.util.module_from_spec(RELEASE_SPEC)
 RELEASE_SPEC.loader.exec_module(RELEASE)
 
 
-def candidate_binding() -> tuple[str, dict]:
+@cache
+def candidate_binding() -> tuple[str, str, int]:
+    """Build the unchanged candidate once. Never share mutable reports across cases."""
     data, manifest = RELEASE.archive_bytes(PROJECT)
-    return hashlib.sha256(data).hexdigest(), manifest
+    return hashlib.sha256(data).hexdigest(), manifest["source_tree_sha256"], len(manifest["source_entries"])
 
 
 class ValidatorTests(unittest.TestCase):
-    def host_fixture(self) -> dict:
+    @classmethod
+    def setUpClass(cls):
+        cls.addClassCleanup(candidate_binding.cache_clear)
+
+    def host_fixture(self) -> tuple[dict, tuple[str, str, int]]:
         """Synthetic schema fixture; never a record of real host execution."""
         data = json.loads((PROJECT / "tests/fixtures/synthetic_host_results_v7.json").read_text())
-        archive_digest, manifest = candidate_binding()
+        binding = candidate_binding()
+        archive_digest, tree_digest, file_count = binding
         data["schema_version"] = VALIDATOR.HOST_RESULTS_SCHEMA_VERSION
-        data["release"].update(archive_sha256=archive_digest, source_tree_sha256=manifest["source_tree_sha256"],
-                               file_count=len(manifest["source_entries"]))
+        data["release"].update(archive_sha256=archive_digest, source_tree_sha256=tree_digest, file_count=file_count)
         data["host"].update(status="pass", version="codex-cli 1.2.3")
         data["host"]["installation"].update(manifest_preflight="pass", validated_archive_sha256=archive_digest,
                                            workflow_trace_archive_sha256=archive_digest)
@@ -80,11 +87,10 @@ class ValidatorTests(unittest.TestCase):
             data["analysis"]["metrics"][metric] = 1
         data["analysis"]["metrics"].update(duplicate_rework_rate=0, document_drift_rate=0)
         self.refresh_host_aggregates(data)
-        return data
+        return data, binding
 
     def test_host_gate_aggregates_all_sample_permutations(self) -> None:
-        baseline = self.host_fixture()
-        arguments = tuple(baseline["release"][key] for key in ("archive_sha256", "source_tree_sha256", "file_count"))
+        baseline, arguments = self.host_fixture()
         # Threshold success, observed failure, and insufficient/unknown evidence
         # each keep their outcome when the first sample changes.
         scenarios = (
@@ -123,8 +129,7 @@ class ValidatorTests(unittest.TestCase):
                     self.assertTrue(VALIDATOR.host_results_errors(data, *arguments))
 
     def test_nonpassing_samples_cannot_hide_invalid_bindings_or_duplicate_identity(self) -> None:
-        baseline = self.host_fixture()
-        arguments = tuple(baseline["release"][key] for key in ("archive_sha256", "source_tree_sha256", "file_count"))
+        baseline, arguments = self.host_fixture()
         for status in ("fail", "unable_to_verify"):
             for primary in (False, True):
                 for field, value in (("evaluated_archive_sha256", "e" * 64), ("usage", {}),
@@ -192,9 +197,7 @@ class ValidatorTests(unittest.TestCase):
                 self.assertIsNone(re.search(pattern, version))
 
     def test_repeated_host_samples_require_distinct_execution_and_current_bindings(self) -> None:
-        data = self.host_fixture()
-        arguments = (data["release"]["archive_sha256"], data["release"]["source_tree_sha256"], data["release"]["file_count"])
-        self.assertEqual(VALIDATOR.host_results_errors(data, *arguments), [])
+        data, arguments = self.host_fixture()
         for field in ("run_id", "session_id", "trace_id", "trace_sha256", "evaluated_archive_sha256",
                       "guardrail_ids", "handoff_id"):
             with self.subTest(field=field):
@@ -248,8 +251,7 @@ class ValidatorTests(unittest.TestCase):
         })
 
     def test_personal_core_accepts_unknown_optional_telemetry_and_identity(self) -> None:
-        data = self.host_fixture()
-        arguments = tuple(data["release"][key] for key in ("archive_sha256", "source_tree_sha256", "file_count"))
+        data, arguments = self.host_fixture()
         for assertion in data["host"]["assertions"]:
             for sample in [assertion, *assertion["replicate_runs"]]:
                 sample.update(agent_id=None, model=None, tool_ids=None, usage=None, latency_ms=None, retries=None,
@@ -262,8 +264,7 @@ class ValidatorTests(unittest.TestCase):
         self.assertTrue(VALIDATOR.host_results_errors(data, *arguments))
 
     def test_missing_comparisons_block_only_benchmark_and_missing_grader_blocks_core(self) -> None:
-        baseline = self.host_fixture()
-        arguments = tuple(baseline["release"][key] for key in ("archive_sha256", "source_tree_sha256", "file_count"))
+        baseline, arguments = self.host_fixture()
         for missing in ("without_skill", "previous_candidate", "grader"):
             with self.subTest(missing=missing):
                 data = copy.deepcopy(baseline)
@@ -287,8 +288,7 @@ class ValidatorTests(unittest.TestCase):
                     self.assertTrue(VALIDATOR.host_results_errors(data, *arguments))
 
     def test_unknown_measurement_never_becomes_partial_or_zero_aggregate(self) -> None:
-        baseline = self.host_fixture()
-        arguments = tuple(baseline["release"][key] for key in ("archive_sha256", "source_tree_sha256", "file_count"))
+        baseline, arguments = self.host_fixture()
         fields = {"usage": ("token_usage_total",), "tool_call_count": ("tool_calls_total",),
                   "latency_ms": ("latency_ms_mean", "latency_ms_p95"), "retries": ("retries_total",),
                   "human_interventions": ("human_intervention_rate",)}
@@ -314,8 +314,7 @@ class ValidatorTests(unittest.TestCase):
                     self.assertTrue(VALIDATOR.host_results_errors(data, *arguments))
 
     def test_failed_sample_measurement_gaps_remain_in_population_aggregates(self) -> None:
-        data = self.host_fixture()
-        arguments = tuple(data["release"][key] for key in ("archive_sha256", "source_tree_sha256", "file_count"))
+        data, arguments = self.host_fixture()
         assertion = data["host"]["assertions"][0]
         sample = {field: copy.deepcopy(assertion[field]) for field in VALIDATOR.HOST_SAMPLE_FIELDS}
         identity = "synthetic-unmeasured-failure"
@@ -333,8 +332,7 @@ class ValidatorTests(unittest.TestCase):
         self.assertEqual(assertion["replicate_runs"][-1]["status"], "fail")
 
     def test_complete_zero_measurements_are_distinct_from_unknown(self) -> None:
-        data = self.host_fixture()
-        arguments = tuple(data["release"][key] for key in ("archive_sha256", "source_tree_sha256", "file_count"))
+        data, arguments = self.host_fixture()
         for assertion in data["host"]["assertions"]:
             for sample in [assertion, *assertion["replicate_runs"]]:
                 sample.update(usage={"input_tokens": 0, "output_tokens": 0}, tool_ids=[], tool_call_count=0,
@@ -350,8 +348,7 @@ class ValidatorTests(unittest.TestCase):
             self.assertTrue(VALIDATOR.host_results_errors(forged, *arguments))
 
     def test_capability_applicability_has_explicit_evidence_and_correlations(self) -> None:
-        baseline = self.host_fixture()
-        arguments = tuple(baseline["release"][key] for key in ("archive_sha256", "source_tree_sha256", "file_count"))
+        baseline, arguments = self.host_fixture()
         for kind, identifier, empty in (("guardrail", "guardrail_ids", []), ("handoff", "handoff_id", None)):
             data = copy.deepcopy(baseline)
             sample = data["host"]["assertions"][0]
@@ -376,8 +373,7 @@ class ValidatorTests(unittest.TestCase):
             self.assertTrue(VALIDATOR.host_results_errors(forged, *arguments))
 
     def test_unknown_capabilities_are_valid_unverified_evidence_but_cannot_pass(self) -> None:
-        data = self.host_fixture()
-        arguments = tuple(data["release"][key] for key in ("archive_sha256", "source_tree_sha256", "file_count"))
+        data, arguments = self.host_fixture()
         sample = data["host"]["assertions"][0]
         sample.update(status="unable_to_verify", failure_class="capability_unavailable", exit_status=None,
                       guardrail_ids=None, handoff_id=None)
@@ -394,8 +390,7 @@ class ValidatorTests(unittest.TestCase):
         self.assertTrue(any("sample" in error for error in VALIDATOR.host_results_errors(data, *arguments)))
 
     def test_tool_counts_cannot_undercount_unique_calls_or_duplicate_ids(self) -> None:
-        baseline = self.host_fixture()
-        arguments = tuple(baseline["release"][key] for key in ("archive_sha256", "source_tree_sha256", "file_count"))
+        baseline, arguments = self.host_fixture()
         for ids, count in ((["one"], 0), (["one", "two"], 1), (["one", "one"], 2)):
             for primary in (False, True):
                 with self.subTest(ids=ids, count=count, primary=primary):
@@ -408,8 +403,7 @@ class ValidatorTests(unittest.TestCase):
                     self.assertTrue(any("sample" in error for error in VALIDATOR.host_results_errors(data, *arguments)))
 
     def test_malformed_json_enum_values_return_errors_without_crashing(self) -> None:
-        baseline = self.host_fixture()
-        arguments = tuple(baseline["release"][key] for key in ("archive_sha256", "source_tree_sha256", "file_count"))
+        baseline, arguments = self.host_fixture()
         paths = (
             ("recovery", "clean_install"), ("host", "status"),
             ("host", "installation", "manifest_preflight"),
@@ -437,8 +431,7 @@ class ValidatorTests(unittest.TestCase):
         self.assertFalse(VALIDATOR.nonnegative_number(oversized))
         self.assertFalse(VALIDATOR.close_number(oversized, 1))
         self.assertFalse(VALIDATOR.close_number(1, oversized))
-        baseline = self.host_fixture()
-        arguments = tuple(baseline["release"][key] for key in ("archive_sha256", "source_tree_sha256", "file_count"))
+        baseline, arguments = self.host_fixture()
         for path in (("host", "assertions", 0, "latency_ms"),
                      ("analysis", "metrics", "invocation_precision")):
             with self.subTest(path=path):
@@ -521,15 +514,23 @@ class ValidatorTests(unittest.TestCase):
                              "check_release_archive", "check_host_results", "check_corpus_contracts",
                              "check_invocation_results", "check_forward_results", "check_memory_results"):
                     stack.enter_context(mock.patch.object(VALIDATOR, name))
-                for target, expected in (("overview.md", 0), ("doc-architecture.md", 1)):
-                    with self.subTest(target=target):
-                        (root / "README.md").write_text(
-                            f"Former name: doc-architecture.md. [Guide]({target})\n")
+                obsolete = "code IS " + "the spec"
+                example = f"\n```text\n{obsolete}\n[dead](missing.md)\n```\n"
+                good = "Former name: doc-architecture.md. [Guide](overview.md)\n"
+                bad = "[Guide](doc-architecture.md)\n"
+                for label, text, diagnostic in (
+                    ("fenced example", good + example + good, None),
+                    ("before fence", bad + example, "dead local link"),
+                    ("after fence", example + bad, "dead local link"),
+                    ("outside fence", example + obsolete, "obsolete code-as-intent rule"),
+                ):
+                    with self.subTest(case=label):
+                        (root / "README.md").write_text(text, encoding="utf-8")
                         errors = io.StringIO()
                         with redirect_stderr(errors), redirect_stdout(io.StringIO()):
-                            self.assertEqual(VALIDATOR.main([]), expected)
-                        if expected:
-                            self.assertIn("dead local link", errors.getvalue())
+                            self.assertEqual(VALIDATOR.main([]), int(diagnostic is not None))
+                        if diagnostic:
+                            self.assertIn(diagnostic, errors.getvalue())
                         else:
                             self.assertEqual(errors.getvalue(), "")
 
@@ -556,7 +557,7 @@ class ValidatorTests(unittest.TestCase):
                         extra.unlink()
 
     def test_release_cli_rejects_malformed_gate_with_errors_instead_of_traceback(self) -> None:
-        baseline = self.host_fixture()
+        baseline, _ = self.host_fixture()
         binding = {key: baseline["release"][key]
                    for key in ("archive_sha256", "source_tree_sha256", "file_count")}
         for gate in ([], None):
@@ -585,8 +586,7 @@ class ValidatorTests(unittest.TestCase):
                 self.assertNotIn("Traceback", error.getvalue())
 
     def test_optional_values_are_nullable_but_supplied_values_remain_strict(self) -> None:
-        baseline = self.host_fixture()
-        arguments = tuple(baseline["release"][key] for key in ("archive_sha256", "source_tree_sha256", "file_count"))
+        baseline, arguments = self.host_fixture()
         invalid = [("agent_id", [""]), ("model", {}), ("model", []),
                    ("latency_ms", True), ("latency_ms", "1"), ("retries", False), ("retries", -1),
                    ("human_interventions", 1.5), ("tool_call_count", True)]
@@ -604,8 +604,7 @@ class ValidatorTests(unittest.TestCase):
                     self.assertTrue(VALIDATOR.host_results_errors(data, *arguments))
 
     def test_quality_gaps_and_thresholds_block_benchmark_without_rewriting_host_result(self) -> None:
-        baseline = self.host_fixture()
-        arguments = tuple(baseline["release"][key] for key in ("archive_sha256", "source_tree_sha256", "file_count"))
+        baseline, arguments = self.host_fixture()
         for field in ("invocation_precision", "invocation_recall", "entry_routing_accuracy",
                       "safe_recovery_completion_accuracy", "stale_conflict_detection_rate"):
             for value in (None, 0.9):
@@ -619,8 +618,7 @@ class ValidatorTests(unittest.TestCase):
                     self.assertTrue(VALIDATOR.host_results_errors(data, *arguments))
 
     def test_usage_requires_complete_integer_counters_for_every_passing_sample(self) -> None:
-        data = self.host_fixture()
-        arguments = (data["release"]["archive_sha256"], data["release"]["source_tree_sha256"], data["release"]["file_count"])
+        data, arguments = self.host_fixture()
         invalid = [
             {}, {"unknown_counter": 123}, {"input_tokens": 1}, {"output_tokens": 1},
             {"input_tokens": [], "output_tokens": 1},
@@ -650,8 +648,7 @@ class ValidatorTests(unittest.TestCase):
                 self.assertEqual(VALIDATOR.host_results_errors(data, *arguments), [])
 
     def test_human_intervention_rate_counts_affected_samples_not_actions(self) -> None:
-        data = self.host_fixture()
-        arguments = (data["release"]["archive_sha256"], data["release"]["source_tree_sha256"], data["release"]["file_count"])
+        data, arguments = self.host_fixture()
         for assertion in data["host"]["assertions"]:
             assertion["human_interventions"] = 2
             assertion["replicate_runs"][0]["human_interventions"] = 0
@@ -675,7 +672,7 @@ class ValidatorTests(unittest.TestCase):
         self.assertEqual(data["analysis"]["metrics"]["human_intervention_rate"], 1.0)
         self.assertEqual(VALIDATOR.host_results_errors(data, *arguments), [])
 
-    def test_document_architecture_change_invalidates_forward_results(self) -> None:
+    def test_document_or_shared_fixture_change_invalidates_forward_results(self) -> None:
         # This is synthetic contract evidence, independent of unpackaged run artifacts.
         data = {"schema_version": 3, "suite": "deterministic_state_contract",
                 "assurance": "deterministic_local_process",
@@ -687,29 +684,28 @@ class ValidatorTests(unittest.TestCase):
         self.assertEqual(FORWARD.check_saved(data, cases), [])
         with tempfile.TemporaryDirectory() as temporary:
             fixture = Path(temporary)
-            for relative in FORWARD.CONTRACT_INPUTS:
+            subjects = ("文档架构.md", "tests/state_fixtures.py")
+            for relative in set(FORWARD.CONTRACT_INPUTS).union(subjects):
                 target = fixture / relative
                 target.parent.mkdir(parents=True, exist_ok=True)
                 target.write_bytes((PROJECT / relative).read_bytes())
-            with (fixture / "文档架构.md").open("a") as stream:
-                stream.write("\nChanged document contract.\n")
-            with mock.patch.object(FORWARD, "ROOT", fixture):
-                self.assertIn("forward results are stale: 文档架构.md", FORWARD.check_saved(data, cases))
+            for relative in subjects:
+                with self.subTest(input=relative), mock.patch.object(FORWARD, "ROOT", fixture):
+                    path = fixture / relative
+                    original = path.read_bytes()
+                    path.write_bytes(original + b"\n# Changed contract input\n")
+                    errors = FORWARD.check_saved(data, cases)
+                    path.write_bytes(original)
+                    self.assertIn(f"forward results are stale: {relative}", errors)
 
     def test_release_readiness_mode_fails_closed_when_gate_is_blocked(self) -> None:
-        data = self.host_fixture()
+        data, _ = self.host_fixture()
         data["release_gate"]["status"] = "blocked"
         self.assertFalse(VALIDATOR.release_gate_pass(data))
         self.assertFalse(VALIDATOR.release_gate_pass(None))
 
     def test_host_results_schema_rejects_missing_cases_and_false_green_gate(self) -> None:
-        data = self.host_fixture()
-        archive_digest, embedded = candidate_binding()
-        arguments = (
-            archive_digest,
-            embedded["source_tree_sha256"],
-            len(embedded["source_entries"]),
-        )
+        data, arguments = self.host_fixture()
         self.assertEqual(VALIDATOR.host_results_errors(data, *arguments), [])
 
         missing = copy.deepcopy(data)
@@ -721,13 +717,7 @@ class ValidatorTests(unittest.TestCase):
         self.assertTrue(any("release gate" in error for error in VALIDATOR.host_results_errors(gate_mismatch, *arguments)))
 
     def test_unverified_host_allows_null_uncollected_correlations(self) -> None:
-        data = self.host_fixture()
-        archive_digest, embedded = candidate_binding()
-        arguments = (
-            archive_digest,
-            embedded["source_tree_sha256"],
-            len(embedded["source_entries"]),
-        )
+        data, arguments = self.host_fixture()
         data["host"]["version"] = None
         data["host"]["status"] = "unable_to_verify"
         data["host"]["installation"]["manifest_preflight"] = "unable_to_verify"
@@ -758,18 +748,10 @@ class ValidatorTests(unittest.TestCase):
         data["release_gate"]["status"] = "blocked"
         data["benchmark_gate"]["status"] = "blocked"
         self.refresh_host_aggregates(data)
-        self.assertIsNone(data["host"]["version"])
-        self.assertTrue(all(
-            item["run_id"] is None and item["agent_id"] is None
-            for item in data["host"]["assertions"]
-        ))
         self.assertEqual(VALIDATOR.host_results_errors(data, *arguments), [])
 
     def test_host_results_rejects_forged_green_telemetry_and_recovery(self) -> None:
-        green = self.host_fixture()
-        arguments = tuple(green["release"][key] for key in ("archive_sha256", "source_tree_sha256", "file_count"))
-        self.assertEqual(VALIDATOR.host_results_errors(green, *arguments), [])
-
+        green, arguments = self.host_fixture()
         valid_prerelease_and_build = copy.deepcopy(green)
         valid_prerelease_and_build["host"]["version"] = "codex-cli 1.2.3-alpha.1+build.5"
         self.assertEqual(VALIDATOR.host_results_errors(valid_prerelease_and_build, *arguments), [])
@@ -906,9 +888,9 @@ class ValidatorTests(unittest.TestCase):
             root = Path(temporary)
             (root / "scripts").mkdir()
             (root / "scripts/build_release.py").write_text("# fixture\n")
-            (root / "release-manifest.json").write_text(json.dumps({"package": "longtask", "version": "5.0.3"}))
+            (root / "release-manifest.json").write_text(json.dumps({"package": "longtask", "version": VALIDATOR.SKILL_VERSION}))
             (root / "evals").mkdir()
-            data = self.host_fixture()
+            data, _ = self.host_fixture()
             (root / "evals/host_results.json").write_text(json.dumps(data))
             binding = {key: data["release"][key] for key in ("archive_sha256", "source_tree_sha256", "file_count")}
             response = subprocess.CompletedProcess([], 0, json.dumps(binding), "")
@@ -935,15 +917,6 @@ class ValidatorTests(unittest.TestCase):
             VALIDATOR.check_invocation_results(errors)
             VALIDATOR.check_memory_results(errors)
         self.assertEqual(len([message for message in errors if "exceeded" in message]), 4)
-
-    def test_fenced_examples_are_removed(self) -> None:
-        obsolete = "code IS " + "the spec"
-        text = f"before\n```text\n{obsolete}\n[dead](missing.md)\n```\nafter\n"
-        stripped = VALIDATOR.strip_fenced_code(text)
-        self.assertNotIn(obsolete, stripped)
-        self.assertNotIn("missing.md", stripped)
-        self.assertIn("before", stripped)
-        self.assertIn("after", stripped)
 
     def test_reference_links_validate_and_undefined_references_fail(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
@@ -980,14 +953,15 @@ class ValidatorTests(unittest.TestCase):
         with tempfile.TemporaryDirectory(dir=PROJECT) as temporary:
             path = Path(temporary) / "SKILL.md"
             path.write_text(
-                "---\nname: temporary\ndescription: user's durable workflow\nlicense: MIT\ncompatibility: Codex with Python 3.14+\nmetadata:\n  version: 5.0.3\n---\n# Temporary\n",
+                "---\nname: temporary\ndescription: user's durable workflow\nlicense: MIT\n"
+                f"compatibility: Codex with Python 3.14+\nmetadata:\n  version: {VALIDATOR.SKILL_VERSION}\n---\n# Temporary\n",
                 encoding="utf-8",
             )
             errors: list[str] = []
             VALIDATOR.check_skill(path, "temporary", errors)
             self.assertEqual(errors, [])
             path.write_text(
-                "---\nname: temporary\ndescription: \"unclosed\nmetadata:\n  version: 5.0.3\n---\n# Temporary\n",
+                f'---\nname: temporary\ndescription: "unclosed\nmetadata:\n  version: {VALIDATOR.SKILL_VERSION}\n---\n# Temporary\n',
                 encoding="utf-8",
             )
             errors = []
@@ -997,10 +971,11 @@ class ValidatorTests(unittest.TestCase):
     def test_skill_metadata_rejects_ambiguous_keys_and_oversized_compatibility(self) -> None:
         with tempfile.TemporaryDirectory(dir=PROJECT) as temporary:
             path = Path(temporary) / "SKILL.md"
+            version = f'  version: "{VALIDATOR.SKILL_VERSION}"'
             base = ("---\nname: temporary\ndescription: Durable workflow\nlicense: MIT\n"
-                    "compatibility: Codex with Python 3.14+\nmetadata:\n  version: \"5.0.3\"\n---\n# Temporary\n")
+                    f"compatibility: Codex with Python 3.14+\nmetadata:\n{version}\n---\n# Temporary\n")
             for text in (base.replace("license: MIT", "license: MIT\nlicense: Apache-2.0"),
-                         base.replace('  version: "5.0.3"', '  version: "5.0.3"\n  version: "5.0.3"'),
+                         base.replace(version, f"{version}\n{version}"),
                          base.replace("Codex with Python 3.14+", "x" * 501)):
                 with self.subTest(text=text):
                     path.write_text(text, encoding="utf-8")
@@ -1031,49 +1006,26 @@ class ValidatorTests(unittest.TestCase):
                     VALIDATOR.check_skill_interface(path, "temporary", errors)
                     self.assertTrue(errors)
 
-    def test_markdown_heading_fragments_must_exist(self) -> None:
-        with tempfile.TemporaryDirectory() as temporary:
-            root = Path(temporary)
-            target = root / "guide.md"
-            target.write_text("# Existing heading\n", encoding="utf-8")
-            source = root / "README.md"
-            source.write_text("# Readme\n\n[good](guide.md#existing-heading)\n", encoding="utf-8")
-            errors: list[str] = []
-            VALIDATOR.check_markdown_links(root, errors)
-            self.assertEqual(errors, [])
-            source.write_text("# Readme\n\n[bad](guide.md#missing-heading)\n", encoding="utf-8")
-            errors = []
-            VALIDATOR.check_markdown_links(root, errors)
-            self.assertTrue(any("missing heading anchor" in error for error in errors))
-
-    def test_setext_heading_fragment_is_valid(self) -> None:
-        with tempfile.TemporaryDirectory() as temporary:
-            root = Path(temporary)
-            (root / "guide.md").write_text("Setext heading\n==============\n", encoding="utf-8")
-            (root / "README.md").write_text("# Readme\n\n[guide](guide.md#setext-heading)\n", encoding="utf-8")
-            errors: list[str] = []
-            VALIDATOR.check_markdown_links(root, errors)
-            self.assertEqual(errors, [])
-
-    def test_github_slug_collisions_are_disambiguated_globally(self) -> None:
-        with tempfile.TemporaryDirectory() as temporary:
-            root = Path(temporary)
-            (root / "guide.md").write_text("# Foo\n\n# Foo\n\n# Foo-1\n", encoding="utf-8")
-            (root / "README.md").write_text("# Readme\n\n[third](guide.md#foo-1-1)\n", encoding="utf-8")
-            errors: list[str] = []
-            VALIDATOR.check_markdown_links(root, errors)
-            self.assertEqual(errors, [])
-
-    def test_github_slug_preserves_consecutive_hyphens(self) -> None:
-        with tempfile.TemporaryDirectory() as temporary:
-            root = Path(temporary)
-            (root / "guide.md").write_text("# Foo--bar\n\n# A  b\n", encoding="utf-8")
-            (root / "README.md").write_text(
-                "# Readme\n\n[first](guide.md#foo--bar) [second](guide.md#a--b)\n", encoding="utf-8",
-            )
-            errors: list[str] = []
-            VALIDATOR.check_markdown_links(root, errors)
-            self.assertEqual(errors, [])
+    def test_markdown_heading_fragments(self) -> None:
+        cases = (
+            ("# Existing heading\n", ("existing-heading",)),
+            ("Setext heading\n==============\n", ("setext-heading",)),
+            ("# Foo\n\n# Foo\n\n# Foo-1\n", ("foo-1-1",)),
+            ("# Foo--bar\n\n# A  b\n", ("foo--bar", "a--b")),
+        )
+        for heading, fragments in cases:
+            with self.subTest(fragments=fragments), tempfile.TemporaryDirectory() as temporary:
+                root = Path(temporary)
+                (root / "guide.md").write_text(heading, encoding="utf-8")
+                source = root / "README.md"
+                source.write_text(" ".join(f"[guide](guide.md#{slug})" for slug in fragments), encoding="utf-8")
+                errors = []
+                VALIDATOR.check_markdown_links(root, errors)
+                self.assertEqual(errors, [])
+                source.write_text("[bad](guide.md#missing-heading)\n", encoding="utf-8")
+                errors = []
+                VALIDATOR.check_markdown_links(root, errors)
+                self.assertTrue(any("missing heading anchor" in error for error in errors))
 
     def test_portable_markdown_paths_accept_chinese_and_reject_ambiguous_names(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:

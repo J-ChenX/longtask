@@ -4,19 +4,12 @@ import os
 import unittest
 
 if __package__:
-    from . import test_longtask_state as fixtures
+    from .state_fixtures import STATE, StateTestCase
 else:
-    import test_longtask_state as fixtures
+    from state_fixtures import STATE, StateTestCase
 
 
-class TaskContractTests(unittest.TestCase):
-    setUp = fixtures.LongtaskStateTests.setUp
-    tearDown = fixtures.LongtaskStateTests.tearDown
-    run_cli = fixtures.LongtaskStateTests.run_cli
-    mutation = fixtures.LongtaskStateTests.mutation
-    review_details = fixtures.LongtaskStateTests.review_details
-    package = staticmethod(fixtures.LongtaskStateTests.package)
-
+class TaskContractTests(StateTestCase):
     def criteria(self):
         return dict(checks=["duration"], constraints=["rows"], source="user request, turn 2", challenge="10x")
 
@@ -172,7 +165,7 @@ class TaskContractTests(unittest.TestCase):
         from unittest import mock
 
         state = self.start(True)
-        runtime = fixtures.STATE
+        runtime = STATE
         args = runtime.parser().parse_args([
             "verify-item", "--self-check", "--root", str(self.root), "--actor", "worker",
             "--expected-task-id", state["task_id"], "--expected-revision", "0",
@@ -222,7 +215,7 @@ class TaskContractTests(unittest.TestCase):
     def test_batch_cannot_cover_a_failed_check_with_another_kind(self):
         s = self.start(True)
         item = s["work_packages"][0]
-        raw = {key: item[key] for key in fixtures.STATE.PACKAGE_REQUIRED_KEYS}
+        raw = {key: item[key] for key in STATE.PACKAGE_REQUIRED_KEYS}
         s = self.mutation(s, "evidence", "--package-id", "item", "--kind", "test", "--check-id", "rows",
                           "--result", "fail", "--summary", "row count")
         s = self.mutation(s, "package", "--data", json.dumps(raw))
@@ -254,7 +247,7 @@ class TaskContractTests(unittest.TestCase):
                           "--details", '{"record_semantics":"non_validation"}')
         self.assertFalse(self.progress()["verified"])
         s["work_packages"][0]["evidence"] = [s["validation_evidence"][0]]
-        self.assertTrue(fixtures.STATE.validate_state(s))
+        self.assertTrue(STATE.validate_state(s))
 
     def test_progress_pagination_keeps_check_identity_and_full_evidence_locator(self):
         checks = [f"case-{n}" for n in range(11)]
@@ -284,7 +277,7 @@ class TaskContractTests(unittest.TestCase):
         self.assertEqual(self.progress()["coverage"], "unmapped")
         s = self.mutation(s, "evidence", "--kind", "test", "--package-id", "item", "--check-id", "duration",
                           "--summary", "4s", "--result", "pass")
-        package = {k: s["work_packages"][0][k] for k in fixtures.STATE.PACKAGE_REQUIRED_KEYS}
+        package = {k: s["work_packages"][0][k] for k in STATE.PACKAGE_REQUIRED_KEYS}
         s = self.mutation(s, "package", "--data", json.dumps(dict(package, status="complete")))
         s = self.mutation(s, "evidence", "--kind", "phase:execution", "--summary", "local checks", "--result", "pass")
         s = self.mutation(s, "transition", "--phase", "review", "--status", "active")
@@ -303,7 +296,7 @@ class TaskContractTests(unittest.TestCase):
         s = self.verify(s, data, self_check=False)
         self.assertNotIn("verification_recovery", self.progress()["diagnostic_codes"])
         for kind in ("phase:execution", "knowledge"):
-            current = fixtures.STATE.latest_current_checks(s, kind)
+            current = STATE.latest_current_checks(s, kind)
             self.assertEqual([item["actor"] for item in current], ["external"])
         s = self.mutation(s, "evidence", "--kind", "review", "--result", "pass",
                           "--details", self.review_details(s["artifact_digest"], ["item"]),

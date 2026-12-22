@@ -1,20 +1,16 @@
 """Actual knowledge defects are advisory, bound and independently consumable."""
-import json
+
 import os
 import unittest
 from unittest.mock import patch
-import test_knowledge_context as fixtures
 
-kc = fixtures.kc
+if __package__:
+    from .knowledge_fixtures import KnowledgeTestCase, kc
+else:
+    from knowledge_fixtures import KnowledgeTestCase, kc
 
 
-class KnowledgeDiagnosticsTests(unittest.TestCase):
-    setUp = fixtures.KnowledgeContextTests.setUp
-    write = fixtures.KnowledgeContextTests.write
-    workspace = fixtures.KnowledgeContextTests.workspace
-    cli = fixtures.KnowledgeContextTests.cli
-    assert_error = fixtures.KnowledgeContextTests.assert_error
-
+class KnowledgeDiagnosticsTests(KnowledgeTestCase):
     def test_actual_findings_orphan_link_purpose_contract_and_process_are_located(self):
         self.write('docs/ARCHITECTURE.md', '# 项目\n\n项目用途。\n[支付](modules/支付结算.md#接口)\n[缺失](modules/不存在.md)\n<!-- contract: IF-PAY-01 -->\n')
         self.write('docs/modules/支付结算.md', '# 支付结算\n\n处理结算。\n\n## 接口\n合同 ID: IF-PAY-01\n[失效](#旧接口)\n本次会话的任务进度：调查中断。\n')

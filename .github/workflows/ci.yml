@@ -64,6 +64,15 @@ jobs:
         run: python -m unittest discover -s tests -p test_windows*.py -v
       - name: Run native continuity notice consumers
         run: python -m unittest discover -s tests -p test_native_notice.py -v
+      - name: Run same-thread recovery and session permissions
+        run: python -m unittest -v tests.test_compact_focus tests.test_session_permissions
+      - name: Run Windows path and interrupted cleanup scenarios
+        run: >-
+          python -m unittest -v
+          tests.test_task_contract.TaskContractTests.test_unc_is_environment_failure_without_storage_access
+          tests.test_longtask_state.LongtaskStateTests.test_finish_removes_execution_history_and_next_init_has_no_archive
+          tests.test_longtask_state.LongtaskStateTests.test_finish_interrupted_before_journal_delete_revalidates_and_retries
+          tests.test_longtask_state.LongtaskStateTests.test_finish_interrupted_after_journal_delete_revalidates_and_retries
       - name: Run bound hook commands
         run: python -m unittest discover -s tests -p test_longtask_hooks.py -k HookCommandTests -v
       - name: Run portable release contracts

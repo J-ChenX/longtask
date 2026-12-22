@@ -4,8 +4,12 @@ import os
 from pathlib import Path
 import subprocess
 import sys
-import tempfile
 import unittest
+
+if __package__:
+    from .windows_fixtures import WindowsTestCase
+else:
+    from windows_fixtures import WindowsTestCase
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'scripts'))
@@ -13,13 +17,9 @@ import longtask_hooks as hooks
 
 
 @unittest.skipUnless(os.name == 'nt', 'requires native Windows hook consumer')
-class WindowsHookTests(unittest.TestCase):
+class WindowsHookTests(WindowsTestCase):
     def setUp(self):
-        temp = tempfile.TemporaryDirectory(prefix='longtask-hooks-native-')
-        self.addCleanup(temp.cleanup)
-        self.base = Path(temp.name)
-        self.root = self.base / 'workspace'
-        self.root.mkdir()
+        super().setUp()
         process = subprocess.run([sys.executable, str(ROOT / 'scripts/longtask_state.py'),
                                   'init', '--root', str(self.root), '--task-id', 'hooks',
                                   '--mode', 'continue', '--goal', 'Native bridge'], capture_output=True)
@@ -51,10 +51,7 @@ class WindowsHookTests(unittest.TestCase):
 
     def test_junction_ancestor_never_resolves_to_checkpoint(self):
         alias = self.base / 'alias'
-        process = subprocess.run(['cmd', '/d', '/c', 'mklink', '/J', str(alias), str(self.root)],
-                                 capture_output=True)
-        self.assertEqual(process.returncode, 0, process.stderr)
-        self.addCleanup(lambda: os.rmdir(alias))
+        self.junction(alias, self.root)
         self.event['cwd'] = str(alias)
         self.assertIn('checkpoint_unavailable_or_unsafe', self.context())
 

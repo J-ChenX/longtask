@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import importlib.util
-import ctypes
 import json
 import os
 from pathlib import Path
@@ -12,6 +11,13 @@ import tempfile
 import unittest
 from unittest import mock
 
+if __package__:
+    from .state_fixtures import StateTestCase
+    from .windows_fixtures import WindowsTestCase
+else:
+    from state_fixtures import StateTestCase
+    from windows_fixtures import WindowsTestCase
+
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
 SPEC = importlib.util.spec_from_file_location("longtask_state_native", ROOT / "scripts/longtask_state.py")
@@ -20,7 +26,7 @@ SPEC.loader.exec_module(state)
 
 
 @unittest.skipUnless(os.name == "nt", "requires native Windows state consumers")
-class WindowsStateTests(unittest.TestCase):
+class WindowsStateTests(WindowsTestCase):
     def test_cli_root_junction_and_reparse_ancestor_fail_without_target_writes(self):
         with tempfile.TemporaryDirectory(prefix="longtask-root-alias-") as temp:
             base = Path(temp)
@@ -37,19 +43,6 @@ class WindowsStateTests(unittest.TestCase):
                 self.assertFalse((target / ".longtask").exists())
                 self.assertFalse((target / "child/.longtask").exists())
             alias.rmdir()
-
-    def setUp(self):
-        temporary = tempfile.TemporaryDirectory(prefix="longtask-state-native-")
-        self.addCleanup(temporary.cleanup)
-        self.base = Path(temporary.name)
-        self.root = self.base / "workspace"
-        self.root.mkdir()
-
-    def junction(self, path, target):
-        result = subprocess.run(["cmd", "/d", "/c", "mklink", "/J", str(path), str(target)],
-                                capture_output=True)
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.addCleanup(lambda: os.rmdir(path) if path.exists() else None)
 
     def runtime_file(self, name, data=b"{}", mode=0o600):
         runtime = self.root / ".longtask"
@@ -86,13 +79,7 @@ class WindowsStateTests(unittest.TestCase):
         ancestor.mkdir()
         long_root = ancestor / "workspace"
         long_root.mkdir()
-        buffer = ctypes.create_unicode_buffer(32768)
-        length = ctypes.windll.kernel32.GetShortPathNameW(str(ancestor), buffer, len(buffer))
-        self.assertTrue(0 < length < len(buffer))
-        short_ancestor = Path(buffer.value)
-        self.assertNotEqual(short_ancestor.name.casefold(), ancestor.name.casefold(),
-                            "native alias fixture requires DOS 8.3 creation on TEMP volume")
-        self.root = short_ancestor / "workspace"
+        self.root = self.short_path(ancestor) / "workspace"
         self.assertNotEqual(self.root.absolute(), self.root.resolve())
         current = self.init()
         self.assertTrue((long_root / ".longtask/state.json").is_file())
@@ -124,13 +111,7 @@ class WindowsStateTests(unittest.TestCase):
     def test_active_dos_short_name_aliases_are_rejected_even_for_one_package(self):
         directory = self.root / "LongDirectoryName"
         directory.mkdir()
-        buffer = ctypes.create_unicode_buffer(32768)
-        length = ctypes.windll.kernel32.GetShortPathNameW(str(directory), buffer, len(buffer))
-        self.assertGreater(length, 0)
-        self.assertLess(length, len(buffer))
-        short = Path(buffer.value).name
-        self.assertNotEqual(short.casefold(), directory.name.casefold(),
-                            "native alias fixture requires DOS 8.3 creation on TEMP volume")
+        short = self.short_path(directory).name
         for targets in ((short,), (short + "/new.py",),
                         (directory.name, short + "/new.py"),
                         (short + "/new.py", directory.name)):
@@ -211,13 +192,12 @@ class WindowsStateTests(unittest.TestCase):
                                 for e in self.aliases("safe")))
 
     def test_late_write_set_hardlink_fails_query_and_cas_without_mutation(self):
-        from test_longtask_state import LongtaskStateTests
         directory = self.root / "safe"
         directory.mkdir()
         target = directory / "file"
         target.write_bytes(b"data")
         initial = self.init()
-        package = LongtaskStateTests.package("active", status="active", write_set=["safe"],
+        package = StateTestCase.package("active", status="active", write_set=["safe"],
                                             owner="worker", base_revision=initial["artifact_digest"])
         active = self.cli("package", "--expected-task-id", initial["task_id"],
                           "--expected-revision", str(initial["revision"]),
@@ -528,18 +508,6 @@ args.function(args)
             with self.assertRaisesRegex(state.StateError, "changed identity"):
                 state.runtime_read(path)
         self.assertEqual((self.base / "late-alias").read_bytes(), b"private")
-
-    def test_finish_revalidates_both_cleanup_windows_and_keeps_lock_identity(self):
-        import test_longtask_state as fixtures
-
-        for name in ("test_finish_removes_execution_history_and_next_init_has_no_archive",
-                     "test_finish_interrupted_before_journal_delete_revalidates_and_retries",
-                     "test_finish_interrupted_after_journal_delete_revalidates_and_retries"):
-            with self.subTest(scenario=name):
-                case = fixtures.LongtaskStateTests(name)
-                result = unittest.TestResult()
-                case.run(result)
-                self.assertFalse(result.errors or result.failures, result.errors + result.failures)
 
 
 if __name__ == "__main__":

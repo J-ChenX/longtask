@@ -5,21 +5,14 @@ import subprocess
 import sys
 import unittest
 from unittest import mock
-import test_longtask_state as fixtures
 
-STATE = fixtures.STATE
+if __package__:
+    from .state_fixtures import STATE, STATE_SCRIPT, StateTestCase
+else:
+    from state_fixtures import STATE, STATE_SCRIPT, StateTestCase
 
 
-class CheckpointHandoffTests(unittest.TestCase):
-    setUp = fixtures.LongtaskStateTests.setUp
-    tearDown = fixtures.LongtaskStateTests.tearDown
-    run_cli = fixtures.LongtaskStateTests.run_cli
-    init = fixtures.LongtaskStateTests.init
-    package = staticmethod(fixtures.LongtaskStateTests.package)
-    mutation = fixtures.LongtaskStateTests.mutation
-    start_pair = fixtures.LongtaskStateTests.start_pair
-    handoff_payload = fixtures.LongtaskStateTests.handoff_payload
-
+class CheckpointHandoffTests(StateTestCase):
     def inventory(self):
         return {str(p.relative_to(self.root)): p.read_bytes() for p in (self.root / '.longtask').rglob('*') if p.is_file()}
 
@@ -71,10 +64,7 @@ class CheckpointHandoffTests(unittest.TestCase):
         self.assert_binding(head_changed)
 
     def test_review_completion_is_not_reapproved_or_recompleted(self):
-        fixture = fixtures.LongtaskStateTests()
-        fixture.root = self.root
-        state = fixture.complete_review_checkpoint()
-        self.task_id = state['task_id']
+        state = self.complete_review_checkpoint()
         old_evidence = state['validation_evidence']
         (self.root / 'docs/ARCHITECTURE.md').write_text('# changed knowledge')
         changed = self.mutation(state, 'checkpoint', '--handoff-data', self.handoff_payload('review', 'artifact', 'current-workspace'))
@@ -194,14 +184,12 @@ runtime.cmd_checkpoint(Namespace(root=root, expected_task_id=task, expected_revi
 '''
         for stage in ('before', 'after', 'final'):
             with self.subTest(stage=stage):
-                if (self.root / '.longtask').exists():
-                    self.tearDown()
-                    self.setUp()
+                self.new_workspace()
                 state = self.init()
                 (self.root / 'product.py').write_text('changed product')
                 payload = self.handoff_payload('plan')
                 before = self.inventory()
-                result = subprocess.run([sys.executable, '-c', child, str(fixtures.STATE_SCRIPT),
+                result = subprocess.run([sys.executable, '-c', child, str(STATE_SCRIPT),
                                          str(self.root), state['task_id'], stage, payload], capture_output=True, text=True)
                 self.assertEqual(result.returncode, 77, result.stderr)
                 if stage == 'before':

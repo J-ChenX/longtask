@@ -6,7 +6,11 @@ import subprocess
 import sys
 import unittest
 from unittest import mock
-import test_longtask_state as fixtures
+
+if __package__:
+    from .state_fixtures import StateTestCase
+else:
+    from state_fixtures import StateTestCase
 
 SCRIPT = Path(__file__).resolve().parents[1] / 'scripts/discovery_checkpoint.py'
 sys.path.insert(0, str(SCRIPT.parent))
@@ -15,17 +19,7 @@ dc = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(dc)
 
 
-class DiscoveryCheckpointTests(unittest.TestCase):
-    setUp = fixtures.LongtaskStateTests.setUp
-    tearDown = fixtures.LongtaskStateTests.tearDown
-    init = fixtures.LongtaskStateTests.init
-    run_cli = fixtures.LongtaskStateTests.run_cli
-    mutation = fixtures.LongtaskStateTests.mutation
-    handoff_payload = fixtures.LongtaskStateTests.handoff_payload
-    start_pair = fixtures.LongtaskStateTests.start_pair
-    package = staticmethod(fixtures.LongtaskStateTests.package)
-    complete_review_checkpoint = fixtures.LongtaskStateTests.complete_review_checkpoint
-    review_details = fixtures.LongtaskStateTests.review_details
+class DiscoveryCheckpointTests(StateTestCase):
     environment = {'python': '3.14.7', 'transport': 'offline'}
 
     def payload(self, **overrides):
@@ -44,9 +38,6 @@ class DiscoveryCheckpointTests(unittest.TestCase):
 
     def state(self):
         return json.loads((self.root / '.longtask/state.json').read_text())
-
-    def inventory(self):
-        return {str(p.relative_to(self.root)): p.read_bytes() for p in self.root.rglob('*') if p.is_file()}
 
     def test_investigation_interruption_recovers_exclusion_without_test_pass_or_permission(self):
         state = self.init()

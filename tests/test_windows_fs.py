@@ -7,9 +7,13 @@ import os
 from pathlib import Path
 import subprocess
 import sys
-import tempfile
 import unittest
 from unittest import mock
+
+if __package__:
+    from .windows_fixtures import WindowsTestCase
+else:
+    from windows_fixtures import WindowsTestCase
 
 ROOT = Path(__file__).resolve().parents[1]
 if os.name == "nt":
@@ -19,11 +23,9 @@ if os.name == "nt":
 
 
 @unittest.skipUnless(os.name == "nt", "requires native Windows filesystem handles")
-class WindowsFilesystemTests(unittest.TestCase):
+class WindowsFilesystemTests(WindowsTestCase):
     def setUp(self):
-        self.temporary = tempfile.TemporaryDirectory(prefix="longtask-native-")
-        self.addCleanup(self.temporary.cleanup)
-        self.root = Path(self.temporary.name)
+        super().setUp()
         self.parent = fs.open_directory_path(self.root)
         self.addCleanup(os.close, self.parent)
 
@@ -34,12 +36,6 @@ class WindowsFilesystemTests(unittest.TestCase):
             os.fsync(fd)
         finally:
             os.close(fd)
-
-    def junction(self, name, target):
-        result = subprocess.run(["cmd", "/d", "/c", "mklink", "/J", str(self.root / name),
-                                 str(target)], capture_output=True)
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.addCleanup(lambda: os.rmdir(self.root / name) if (self.root / name).exists() else None)
 
     def test_binary_reads_preserve_crlf_control_z_and_nul(self):
         content = b"before\r\n\x1a\0after\n" * 1000
@@ -154,7 +150,7 @@ class WindowsFilesystemTests(unittest.TestCase):
         outside = self.root / "outside"
         outside.mkdir()
         (outside / "sentinel").write_bytes(b"untouched")
-        self.junction("junction", outside)
+        self.junction(self.root / "junction", outside)
         for operation in (
             lambda: fs.open_directory_path(self.root / "junction" / "new", create=True),
             lambda: fs.open("junction", fs.O_DIRECTORY, dir_fd=self.parent),
@@ -212,7 +208,7 @@ class WindowsFilesystemTests(unittest.TestCase):
     def test_subst_root_cannot_hide_junction_ancestor(self):
         outside = self.root / "outside"
         (outside / "nested").mkdir(parents=True)
-        self.junction("junction", outside)
+        self.junction(self.root / "junction", outside)
         used = {drive[:2].casefold() for drive in os.listdrives()}
         drive = next((chr(letter) + ":" for letter in range(ord("Z"), ord("D"), -1)
                       if (chr(letter) + ":").casefold() not in used), None)

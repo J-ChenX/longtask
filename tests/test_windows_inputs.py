@@ -2,31 +2,29 @@
 from __future__ import annotations
 
 import json
-import ctypes
 import os
 from pathlib import Path
 import subprocess
 import sys
-import tempfile
 import unittest
 from unittest import mock
+
+if __package__:
+    from .windows_fixtures import WindowsTestCase
+else:
+    from windows_fixtures import WindowsTestCase
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
 import knowledge_context as kc
 import required_inputs as ri
-import longtask_state as state
 import acceptance_coverage as coverage
 
 
 @unittest.skipUnless(os.name == "nt", "requires native Windows input consumers")
-class WindowsInputTests(unittest.TestCase):
+class WindowsInputTests(WindowsTestCase):
     def setUp(self):
-        temporary = tempfile.TemporaryDirectory(prefix="longtask-inputs-native-")
-        self.addCleanup(temporary.cleanup)
-        self.base = Path(temporary.name)
-        self.root = self.base / "workspace"
-        self.root.mkdir()
+        super().setUp()
         self.write("docs/ARCHITECTURE.md", "# 项目\n\n项目用途。\n\n## 边界\n\n原生读取😀。\n")
         self.write("docs/modules/模块.md", "# 模块\n\n模块职责。\n")
         self.write("source.py", "def example():\n    return '中文😀'\n")
@@ -51,12 +49,6 @@ class WindowsInputTests(unittest.TestCase):
         with self.assertRaises(kc.KnowledgeError) as raised:
             action()
         self.assertIn(raised.exception.code, codes)
-
-    def junction(self, path, target):
-        result = subprocess.run(["cmd", "/d", "/c", "mklink", "/J", str(path), str(target)],
-                                capture_output=True)
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.addCleanup(lambda: os.rmdir(path) if path.exists() else None)
 
     def test_index_read_diagnose_unicode_and_bindings(self):
         workspace = self.workspace()
@@ -134,13 +126,7 @@ class WindowsInputTests(unittest.TestCase):
     def test_short_name_alias_cannot_bypass_excluded_knowledge_namespace(self):
         self.write(".longtask/hidden.md", "not project knowledge")
         directory = self.root / ".longtask"
-        buffer = ctypes.create_unicode_buffer(32768)
-        length = ctypes.windll.kernel32.GetShortPathNameW(str(directory), buffer, len(buffer))
-        self.assertGreater(length, 0)
-        self.assertLess(length, len(buffer))
-        short = Path(buffer.value).name
-        self.assertNotEqual(short.casefold(), directory.name.casefold(),
-                            "native alias fixture requires DOS 8.3 creation on TEMP volume")
+        short = self.short_path(directory).name
         self.error(lambda: self.workspace().read(short + "/hidden.md"), "unsafe_path")
 
     def test_namespace_case_aliases_cannot_expose_state_or_git_inputs(self):

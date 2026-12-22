@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import importlib.util
 import json
 import os
 import stat
@@ -13,16 +12,13 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest import mock
 
-PROJECT = Path(__file__).resolve().parents[1]
-STATE_SCRIPT = PROJECT / "scripts" / "longtask_state.py"
-sys.path.insert(0, str(PROJECT / "scripts"))
-SPEC = importlib.util.spec_from_file_location("longtask_state", STATE_SCRIPT)
-assert SPEC and SPEC.loader
-STATE = importlib.util.module_from_spec(SPEC)
-SPEC.loader.exec_module(STATE)
+if __package__:
+    from .state_fixtures import PROJECT, STATE, STATE_SCRIPT, StateTestCase
+else:
+    from state_fixtures import PROJECT, STATE, STATE_SCRIPT, StateTestCase
 
 
-class LongtaskStateTests(unittest.TestCase):
+class LongtaskStateTests(StateTestCase):
     @unittest.skipIf(os.name == "nt", "native junction equivalent covered separately")
     def test_cli_root_symlink_is_refused_before_target_writes(self):
         alias = self.root / "root-alias"
@@ -32,104 +28,6 @@ class LongtaskStateTests(unittest.TestCase):
                                 capture_output=True)
         self.assertNotEqual(result.returncode, 0, result.stdout)
         self.assertFalse((self.root / ".longtask").exists())
-
-    def setUp(self) -> None:
-        self.temporary = tempfile.TemporaryDirectory()
-        self.root = Path(self.temporary.name)
-
-    def tearDown(self) -> None:
-        self.temporary.cleanup()
-
-    def run_cli(self, *arguments: str, ok: bool = True) -> dict:
-        mutations = {
-            "checkpoint", "approve", "transition", "package", "handoff", "evidence",
-            "blocker", "review", "goal", "modify", "reconcile-events", "finish",
-        }
-        if arguments and arguments[0] in mutations and "--expected-task-id" not in arguments:
-            arguments = (arguments[0], "--expected-task-id", self.task_id, *arguments[1:])
-        result = subprocess.run(
-            [sys.executable, str(STATE_SCRIPT), *arguments],
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-        if ok and result.returncode != 0:
-            self.fail(f"command failed: {result.stderr}")
-        if not ok and result.returncode == 0:
-            self.fail(f"command unexpectedly passed: {result.stdout}")
-        return json.loads(result.stdout if result.returncode == 0 else result.stderr)
-
-    def route(self, choice: str | None = None) -> dict:
-        args = ["route", "--root", str(self.root)]
-        if choice is not None:
-            args.extend(["--resume-choice", choice])
-        return self.run_cli(*args)
-
-    def init(self, mode: str = "setup") -> dict:
-        state = self.run_cli(
-            "init", "--root", str(self.root), "--task-id", "example-task", "--mode", mode,
-            "--goal", "Verify durable orchestration",
-        )
-        self.task_id = state["task_id"]
-        return state
-
-    @staticmethod
-    def package(package_id: str, **overrides: object) -> dict:
-        value = {
-            "id": package_id,
-            "objective": f"Implement {package_id}",
-            "status": "planned",
-            "dependencies": [],
-            "affected_modules": ["workflow"],
-            "write_set": [f"{package_id}.py"],
-            "acceptance_checks": [f"test {package_id}"],
-            "base_revision": "sha256:" + "0" * 64,
-            "risk": "low",
-            "risk_level": "low",
-            "required_review_roles": ["independent-quality"],
-            "rollback": "revert the package",
-            "stopping_condition": "acceptance check fails twice",
-            "owner": None,
-            "lease_expires": None,
-            "contributors": ["worker"],
-        }
-        value.update(overrides)
-        if value["status"] == "active":
-            value["baseline_manifest"] = {
-                "artifact_digest": value["base_revision"],
-                "files": {},
-            }
-        return value
-
-    def review_details(self, digest: str, covered_package_ids: list[str] | None = None) -> str:
-        frozen = json.loads((self.root / ".longtask/state.json").read_text())
-        return json.dumps({
-            **{key: frozen[key] for key in ("task_id", "evidence_epoch", "head_commit")},
-            "reviewer": "reviewer",
-            "role": "independent-quality",
-            "scope": ["integrated artifact"],
-            "base_revision": digest,
-            "artifact_digest": digest,
-            "status": "approved",
-            "findings": [],
-            "evidence": ["deterministic checks"],
-            "coverage_gaps": [],
-            "assumptions": [],
-            "covered_package_ids": covered_package_ids or [],
-        })
-
-    def handoff_payload(self, intent: str = "execute", target_kind: str = "task", target_ref: str | None = None) -> str:
-        target_ref = target_ref or self.task_id
-        return json.dumps({
-            "intent": intent,
-            "objective": f"Perform the next {intent} step.",
-            "reason": "The prior window reached a durable boundary.",
-            "target": {"kind": target_kind, "ref": target_ref},
-            "required_inputs": ["state:current", "docs/ARCHITECTURE.md"],
-            "acceptance_checks": [f"The {intent} step has version-bound evidence."],
-            "next_if_pass": {"intent": "review", "objective": "Review the resulting artifact."},
-            "next_if_fail": {"intent": "decide", "objective": "Resolve the failed step before continuing."},
-        })
 
     def test_routes_empty_existing_and_documented_projects(self) -> None:
         self.assertEqual(self.route()["entry"], "setup")
@@ -406,48 +304,23 @@ class LongtaskStateTests(unittest.TestCase):
         )
         self.assertIn("phase=review", result["error"])
 
+    def approved_test_checkpoint(self) -> dict:
+        state = self.init("review")
+        state = self.mutation(state, "evidence", "--kind", "test", "--summary", "isolated checks passed",
+                              "--result", "pass", "--command", "unit-test", actor="agent")
+        approved = self.approve_review(state)
+        self.assertEqual(approved["revision"], 4)
+        self.assertEqual(approved["evidence_epoch"], state["evidence_epoch"])
+        return approved
+
     def test_completion_is_revision_bound_and_content_change_routes_to_review(self) -> None:
-        self.init("review")
-        evidence_state = self.run_cli(
-            "evidence", "--root", str(self.root), "--expected-revision", "0", "--kind", "test",
-            "--summary", "isolated checks passed", "--result", "pass", "--command", "unit-test",
-        )
-        self.run_cli(
-            "evidence", "--root", str(self.root), "--expected-revision", "1", "--kind", "review",
-            "--summary", "independent review passed", "--result", "pass", "--actor", "reviewer",
-            "--details", self.review_details(evidence_state["artifact_digest"]),
-        )
-        self.run_cli(
-            "evidence", "--root", str(self.root), "--expected-revision", "2", "--kind", "phase:review",
-            "--summary", "review exit checks passed", "--result", "pass", "--actor", "reviewer",
-        )
-        self.run_cli(
-            "approve", "--root", str(self.root), "--expected-revision", "3", "--scope", "review",
-            "--actor", "integrator",
-        )
-        self.run_cli(
-            "transition", "--root", str(self.root), "--expected-revision", "4",
-            "--phase", "complete", "--status", "complete",
-        )
+        approved = self.approved_test_checkpoint()
+        self.mutation(approved, "transition", "--phase", "complete", "--status", "complete", actor="agent")
         self.assertEqual(self.route()["entry"], "complete")
         (self.root / "changed.py").write_text("changed = True\n", encoding="utf-8")
         result = self.route()
         self.assertEqual(result["entry"], "review")
         self.assertTrue(result["stale"])
-
-    def complete_review_checkpoint(self, *, knowledge: bool = True) -> dict:
-        (self.root / "docs").mkdir(exist_ok=True)
-        (self.root / "docs/ARCHITECTURE.md").write_text("# Current project content\n", encoding="utf-8")
-        state = self.init("review")
-        if knowledge:
-            state = self.mutation(state, "evidence", "--kind", "knowledge", "--check-id", "project-content-merged",
-                                  "--summary", "Current project facts merged into architecture", "--result", "pass")
-        state = self.mutation(state, "evidence", "--kind", "review", "--summary", "Independent review passed",
-                              "--result", "pass", "--details", self.review_details(state["artifact_digest"]), actor="reviewer")
-        state = self.mutation(state, "evidence", "--kind", "phase:review", "--summary", "Review exit checks passed",
-                              "--result", "pass", actor="reviewer")
-        state = self.mutation(state, "approve", "--scope", "review", actor="integrator")
-        return self.mutation(state, "transition", "--phase", "complete", "--status", "complete")
 
     def test_finish_removes_execution_history_and_next_init_has_no_archive(self) -> None:
         state = self.complete_review_checkpoint()
@@ -814,7 +687,7 @@ class LongtaskStateTests(unittest.TestCase):
         self.assertTrue(any("passing evidence" in error for error in errors))
 
     def test_digest_hashes_symlink_identity_without_following_target(self) -> None:
-        outside = Path(self.temporary.name).parent / f"{self.root.name}-secret.txt"
+        outside = self.root.parent / f"{self.root.name}-secret.txt"
         outside.write_text("first\n", encoding="utf-8")
         try:
             link = self.root / "linked.txt"
@@ -960,13 +833,20 @@ class LongtaskStateTests(unittest.TestCase):
         )
         self.assertIn("review blockers remain", result["error"])
 
-    def test_malformed_nested_state_returns_errors_instead_of_crashing(self) -> None:
+    def test_validate_reports_malformed_state_fields(self) -> None:
         self.init("review")
-        path, state = STATE.load_state(self.root)
-        state["review"] = "broken"
-        path.write_text(json.dumps(state), encoding="utf-8")
-        result = self.run_cli("validate", "--root", str(self.root), ok=False)
-        self.assertIn("review must be an object", result["error"])
+        path, valid = STATE.load_state(self.root)
+        cases = (
+            ({"review": "broken"}, "review must be an object"),
+            ({"phase": "complete", "status": "complete", "validation_evidence": [[]]},
+             "validation_evidence[0] must be an object"),
+            ({"unexpected": True}, "unexpected state keys"),
+        )
+        for changes, message in cases:
+            with self.subTest(changes=changes):
+                path.write_text(json.dumps({**valid, **changes}), encoding="utf-8")
+                result = self.run_cli("validate", "--root", str(self.root), ok=False)
+                self.assertIn(message, result["error"])
 
     def test_malformed_cross_reference_containers_return_structured_errors(self) -> None:
         self.init("continue")
@@ -990,24 +870,6 @@ class LongtaskStateTests(unittest.TestCase):
         errors = STATE.validate_state(state)
         self.assertTrue(any("validation_evidence[0].kind" in error for error in errors))
         self.assertTrue(any("validation_evidence[0].result" in error for error in errors))
-
-    def test_malformed_completion_evidence_returns_errors_instead_of_crashing(self) -> None:
-        self.init("review")
-        path, state = STATE.load_state(self.root)
-        state["phase"] = "complete"
-        state["status"] = "complete"
-        state["validation_evidence"] = [[]]
-        path.write_text(json.dumps(state), encoding="utf-8")
-        result = self.run_cli("validate", "--root", str(self.root), ok=False)
-        self.assertIn("validation_evidence[0] must be an object", result["error"])
-
-    def test_runtime_rejects_schema_unknown_keys(self) -> None:
-        self.init("review")
-        path, state = STATE.load_state(self.root)
-        state["unexpected"] = True
-        path.write_text(json.dumps(state), encoding="utf-8")
-        result = self.run_cli("validate", "--root", str(self.root), ok=False)
-        self.assertIn("unexpected state keys", result["error"])
 
     def test_runtime_rejects_bool_integer_bad_timestamp_and_malformed_blocker(self) -> None:
         self.init("review")
@@ -1057,45 +919,24 @@ class LongtaskStateTests(unittest.TestCase):
         self.assertEqual(state["blockers"], [])
         self.assertEqual(state["resolved_blockers"][0]["verification_actor"], "verifier")
 
-    def test_event_append_failure_returns_warning_after_persisted_state(self) -> None:
-        self.init()
-        arguments = Namespace(
-            root=str(self.root), expected_task_id=self.task_id, expected_revision=0,
-            actor="agent", next_action=None,
-        )
-        with mock.patch.object(STATE, "append_event", side_effect=OSError("disk full")):
-            result = STATE.cmd_checkpoint(arguments)
-        self.assertEqual(result["revision"], 1)
-        self.assertIn("_runtime_warnings", result)
-        _, persisted = STATE.load_state(self.root)
-        self.assertEqual(persisted["revision"], 1)
-        self.assertEqual(persisted["event_revision"], 0)
-        self.assertNotIn("_runtime_warnings", persisted)
-        self.assertTrue(any("event log revision" in error for error in STATE.validate_state(persisted)))
-        reconciled = self.run_cli(
-            "reconcile-events", "--root", str(self.root), "--expected-revision", "1",
-            "--reason", "simulated event append failure", "--actor", "operator",
-        )
-        self.assertEqual(reconciled["event_revision"], 1)
-        self.assertTrue(self.run_cli("validate", "--root", str(self.root))["valid"])
-
-    def test_event_security_error_returns_warning_after_persisted_state(self) -> None:
-        self.init()
-        arguments = Namespace(
-            root=str(self.root), expected_task_id=self.task_id, expected_revision=0,
-            actor="agent", next_action=None,
-        )
-        with mock.patch.object(STATE, "append_event", side_effect=STATE.StateError("inode changed")):
-            result = STATE.cmd_checkpoint(arguments)
-        self.assertEqual(result["revision"], 1)
-        self.assertIn("inode changed", result["_runtime_warnings"][0])
-        _, persisted = STATE.load_state(self.root)
-        self.assertEqual((persisted["revision"], persisted["event_revision"]), (1, 0))
-        reconciled = self.run_cli(
-            "reconcile-events", "--root", str(self.root), "--expected-revision", "1",
-            "--reason", "repair simulated inode race", "--actor", "operator",
-        )
-        self.assertEqual(reconciled["event_revision"], 1)
+    def test_event_append_failure_warns_and_reconciles_persisted_state(self) -> None:
+        for failure in (OSError("disk full"), STATE.StateError("inode changed")):
+            with self.subTest(failure=failure):
+                self.new_workspace()
+                self.init()
+                args = Namespace(root=str(self.root), expected_task_id=self.task_id, expected_revision=0,
+                                 actor="agent", next_action=None)
+                with mock.patch.object(STATE, "append_event", side_effect=failure):
+                    result = STATE.cmd_checkpoint(args)
+                self.assertEqual(result["revision"], 1)
+                self.assertIn(str(failure), result["_runtime_warnings"][0])
+                _, persisted = STATE.load_state(self.root)
+                self.assertEqual((persisted["revision"], persisted["event_revision"]), (1, 0))
+                self.assertNotIn("_runtime_warnings", persisted)
+                self.assertTrue(any("event log revision" in error for error in STATE.validate_state(persisted)))
+                reconciled = self.mutation(persisted, "reconcile-events", "--reason", str(failure), actor="operator")
+                self.assertEqual(reconciled["event_revision"], 1)
+                self.assertTrue(self.run_cli("validate", "--root", str(self.root))["valid"])
 
     def test_event_log_ahead_is_idempotently_reconciled_after_final_state_write_failure(self) -> None:
         self.init()
@@ -1132,7 +973,7 @@ class LongtaskStateTests(unittest.TestCase):
         self.init()
         state_path, persisted = STATE.load_state(self.root)
         events = state_path.with_name("events.jsonl")
-        outside = Path(self.temporary.name).parent / f"{self.root.name}-external-events.jsonl"
+        outside = self.root.parent / f"{self.root.name}-external-events.jsonl"
         events.replace(outside)
         events.hardlink_to(outside)
         before = outside.read_bytes()
@@ -1151,7 +992,7 @@ class LongtaskStateTests(unittest.TestCase):
         self.init()
         state_path, persisted = STATE.load_state(self.root)
         lock = state_path.with_name(".state.lock")
-        outside = Path(self.temporary.name).parent / f"{self.root.name}-external-lock"
+        outside = self.root.parent / f"{self.root.name}-external-lock"
         lock.write_bytes(b"")
         lock.replace(outside)
         lock.hardlink_to(outside)
@@ -1266,32 +1107,10 @@ class LongtaskStateTests(unittest.TestCase):
         self.assertIn("target architecture/documentation/execution", result["error"])
 
     def test_review_approval_cannot_be_replaced_by_design_approval_at_completion(self) -> None:
-        self.init("review")
-        evidence_state = self.run_cli(
-            "evidence", "--root", str(self.root), "--expected-revision", "0", "--kind", "test",
-            "--summary", "checks passed", "--result", "pass",
-        )
-        self.run_cli(
-            "evidence", "--root", str(self.root), "--expected-revision", "1", "--kind", "review",
-            "--summary", "review passed", "--result", "pass", "--actor", "reviewer",
-            "--details", self.review_details(evidence_state["artifact_digest"]),
-        )
-        self.run_cli(
-            "evidence", "--root", str(self.root), "--expected-revision", "2", "--kind", "phase:review",
-            "--summary", "review exit checks passed", "--result", "pass", "--actor", "reviewer",
-        )
-        self.run_cli(
-            "approve", "--root", str(self.root), "--expected-revision", "3", "--scope", "review",
-            "--actor", "integrator",
-        )
-        self.run_cli(
-            "approve", "--root", str(self.root), "--expected-revision", "4", "--scope", "design",
-            "--actor", "integrator",
-        )
-        result = self.run_cli(
-            "transition", "--root", str(self.root), "--expected-revision", "5",
-            "--phase", "complete", "--status", "complete", ok=False,
-        )
+        state = self.approved_test_checkpoint()
+        state = self.mutation(state, "approve", "--scope", "design", actor="integrator")
+        result = self.mutation(state, "transition", "--phase", "complete", "--status", "complete",
+                               actor="agent", ok=False)
         self.assertIn("approval scope", result["error"])
 
     def test_failing_review_on_current_digest_blocks_other_review_approval(self) -> None:
@@ -1549,20 +1368,6 @@ class LongtaskStateTests(unittest.TestCase):
             "--data", json.dumps(changed_base), "--actor", "worker", ok=False,
         )
         self.assertIn("base_revision is immutable", rejected["error"])
-
-    def mutation(self, state: dict, command: str, *arguments: str, ok: bool = True, actor: str = "worker") -> dict:
-        return self.run_cli(command, "--root", str(self.root), "--expected-task-id", state["task_id"], "--expected-revision", str(state["revision"]),
-                            "--actor", actor, *arguments, ok=ok)
-
-    def start_pair(self) -> tuple[dict, list[dict]]:
-        state = self.init("continue")
-        packages = [self.package(name, status="active", base_revision=state["artifact_digest"],
-                                 write_set=[name], owner=name,
-                                 lease_expires=(datetime.now(timezone.utc) + timedelta(hours=1)).isoformat())
-                    for name in ("first", "second")]
-        for package in packages:
-            state = self.mutation(state, "package", "--data", json.dumps(package), actor=package["owner"])
-        return state, packages
 
     def complete_package(self, state: dict, package: dict) -> dict:
         state = self.mutation(state, "evidence", "--kind", "test", "--summary", "current acceptance passed",
@@ -2272,23 +2077,8 @@ class LongtaskStateTests(unittest.TestCase):
             "evidence", "--root", str(self.root), "--expected-revision", "3", "--kind", "test",
             "--summary", "integration passed", "--result", "pass",
         )
-        self.run_cli(
-            "evidence", "--root", str(self.root), "--expected-revision", "4", "--kind", "review",
-            "--summary", "review passed", "--result", "pass", "--actor", "reviewer",
-            "--details", self.review_details(state["artifact_digest"], ["regressed"]),
-        )
-        self.run_cli(
-            "evidence", "--root", str(self.root), "--expected-revision", "5", "--kind", "phase:review",
-            "--summary", "review exit checks passed", "--result", "pass", "--actor", "reviewer",
-        )
-        self.run_cli(
-            "approve", "--root", str(self.root), "--expected-revision", "6", "--scope", "review",
-            "--actor", "integrator",
-        )
-        self.run_cli(
-            "transition", "--root", str(self.root), "--expected-revision", "7",
-            "--phase", "complete", "--status", "complete",
-        )
+        approved = self.approve_review(state, ["regressed"])
+        self.mutation(approved, "transition", "--phase", "complete", "--status", "complete", actor="agent")
         failed = self.run_cli(
             "evidence", "--root", str(self.root), "--expected-revision", "8", "--kind", "test",
             "--summary", "post-completion regression", "--result", "fail", "--check-id", "test regressed",
@@ -2299,28 +2089,8 @@ class LongtaskStateTests(unittest.TestCase):
         self.assertNotEqual(self.route()["entry"], "complete")
 
     def test_global_failure_after_completion_reopens_review(self) -> None:
-        self.init("review")
-        state = self.run_cli(
-            "evidence", "--root", str(self.root), "--expected-revision", "0", "--kind", "test",
-            "--summary", "checks passed", "--result", "pass",
-        )
-        self.run_cli(
-            "evidence", "--root", str(self.root), "--expected-revision", "1", "--kind", "review",
-            "--summary", "review passed", "--result", "pass", "--actor", "reviewer",
-            "--details", self.review_details(state["artifact_digest"]),
-        )
-        self.run_cli(
-            "evidence", "--root", str(self.root), "--expected-revision", "2", "--kind", "phase:review",
-            "--summary", "review exit checks passed", "--result", "pass", "--actor", "reviewer",
-        )
-        self.run_cli(
-            "approve", "--root", str(self.root), "--expected-revision", "3", "--scope", "review",
-            "--actor", "integrator",
-        )
-        self.run_cli(
-            "transition", "--root", str(self.root), "--expected-revision", "4",
-            "--phase", "complete", "--status", "complete",
-        )
+        approved = self.approved_test_checkpoint()
+        self.mutation(approved, "transition", "--phase", "complete", "--status", "complete", actor="agent")
         failed = self.run_cli(
             "evidence", "--root", str(self.root), "--expected-revision", "5", "--kind", "test",
             "--summary", "later integration failure", "--result", "fail", "--actor", "tester",
@@ -2390,24 +2160,7 @@ class LongtaskStateTests(unittest.TestCase):
         (self.root / "tracked.txt").write_text("stable\n", encoding="utf-8")
         subprocess.run(["git", "-C", str(self.root), "add", "tracked.txt"], check=True)
         subprocess.run(["git", "-C", str(self.root), "commit", "-q", "-m", "base"], check=True)
-        self.init("review")
-        evidence_state = self.run_cli(
-            "evidence", "--root", str(self.root), "--expected-revision", "0", "--kind", "test",
-            "--summary", "checks passed", "--result", "pass",
-        )
-        self.run_cli(
-            "evidence", "--root", str(self.root), "--expected-revision", "1", "--kind", "review",
-            "--summary", "review passed", "--result", "pass", "--actor", "reviewer",
-            "--details", self.review_details(evidence_state["artifact_digest"]),
-        )
-        self.run_cli(
-            "evidence", "--root", str(self.root), "--expected-revision", "2", "--kind", "phase:review",
-            "--summary", "review exit checks passed", "--result", "pass", "--actor", "reviewer",
-        )
-        self.run_cli(
-            "approve", "--root", str(self.root), "--expected-revision", "3", "--scope", "review",
-            "--actor", "integrator",
-        )
+        approved = self.approved_test_checkpoint()
         subprocess.run(["git", "-C", str(self.root), "commit", "-q", "--allow-empty", "-m", "new head"], check=True)
         result = self.run_cli(
             "transition", "--root", str(self.root), "--expected-revision", "4",
@@ -2416,7 +2169,7 @@ class LongtaskStateTests(unittest.TestCase):
         self.assertIn("current passing evidence", result["error"])
         refreshed = self.run_cli("checkpoint", "--root", str(self.root), "--expected-revision", "4")
         self.assertIsNone(refreshed["approval"])
-        self.assertEqual(refreshed["evidence_epoch"], evidence_state["evidence_epoch"] + 1)
+        self.assertEqual(refreshed["evidence_epoch"], approved["evidence_epoch"] + 1)
         self.run_cli("approve", "--root", str(self.root), "--expected-revision", "5",
                      "--scope", "review", "--actor", "integrator", ok=False)
         self.run_cli("transition", "--root", str(self.root), "--expected-revision", "5",
@@ -3109,7 +2862,7 @@ runtime.cmd_init(args)
                 self.assertEqual(self.route()["revision"], 0)
 
     def test_task_lock_ancestor_symlink_fails_before_external_write(self) -> None:
-        outside = Path(self.temporary.name).parent / f"{self.root.name}-outside-tasks"
+        outside = self.root.parent / f"{self.root.name}-outside-tasks"
         outside.mkdir()
         (self.root / "docs").mkdir()
         (self.root / "docs" / "tasks").symlink_to(outside, target_is_directory=True)

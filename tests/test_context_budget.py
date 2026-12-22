@@ -4,26 +4,16 @@ import copy
 import json
 import unittest
 from unittest import mock
-import test_longtask_state as fixtures
 
-STATE = fixtures.STATE
+if __package__:
+    from .state_fixtures import STATE, StateTestCase
+else:
+    from state_fixtures import STATE, StateTestCase
 
 
-class ContextBudgetTests(unittest.TestCase):
-    setUp = fixtures.LongtaskStateTests.setUp
-    tearDown = fixtures.LongtaskStateTests.tearDown
-    run_cli = fixtures.LongtaskStateTests.run_cli
-    init = fixtures.LongtaskStateTests.init
-    package = staticmethod(fixtures.LongtaskStateTests.package)
-    mutation = fixtures.LongtaskStateTests.mutation
-    start_pair = fixtures.LongtaskStateTests.start_pair
-    handoff_payload = fixtures.LongtaskStateTests.handoff_payload
-
+class ContextBudgetTests(StateTestCase):
     def query(self, *args):
         return self.run_cli('context', '--root', str(self.root), *args)
-
-    def inventory(self):
-        return {str(p.relative_to(self.root)): p.read_bytes() for p in self.root.rglob('*') if p.is_file()}
 
     def packages(self, count):
         state = self.init()
@@ -56,9 +46,7 @@ class ContextBudgetTests(unittest.TestCase):
     def test_one_ten_and_hundred_packages_paged_then_load_detail(self):
         for count in (1, 10, 100):
             with self.subTest(count=count):
-                if (self.root / '.longtask').exists():
-                    self.tearDown()
-                    self.setUp()
+                self.new_workspace()
                 state = self.packages(count)
                 before = self.inventory()
                 offset, seen = 0, []

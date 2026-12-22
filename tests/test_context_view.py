@@ -2,28 +2,19 @@ from argparse import Namespace
 import json
 import unittest
 from unittest import mock
-import test_longtask_state as fixtures
-STATE = fixtures.STATE
+
+if __package__:
+    from .state_fixtures import STATE, StateTestCase
+else:
+    from state_fixtures import STATE, StateTestCase
 
 
-class ContextViewTests(unittest.TestCase):
-    setUp = fixtures.LongtaskStateTests.setUp
-    tearDown = fixtures.LongtaskStateTests.tearDown
-    run_cli = fixtures.LongtaskStateTests.run_cli
-    init = fixtures.LongtaskStateTests.init
-    package = staticmethod(fixtures.LongtaskStateTests.package)
-    mutation = fixtures.LongtaskStateTests.mutation
-    start_pair = fixtures.LongtaskStateTests.start_pair
-    handoff_payload = fixtures.LongtaskStateTests.handoff_payload
-
+class ContextViewTests(StateTestCase):
     def context(self, choice=None):
         args = ["context", "--root", str(self.root)]
         if choice:
             args += ["--resume-choice", choice]
         return self.run_cli(*args)
-
-    def inventory(self):
-        return {str(p.relative_to(self.root)): p.read_bytes() for p in self.root.rglob('*') if p.is_file()}
 
     def test_normal_view_binding_and_no_side_effects(self):
         state = self.init()
@@ -147,9 +138,7 @@ class ContextViewTests(unittest.TestCase):
         self.assertIn('execution_scope_drift', [i['code'] for i in view['diagnostics']])
 
     def test_complete_head_drift_never_recommends_finish(self):
-        fixture = fixtures.LongtaskStateTests()
-        fixture.root = self.root
-        fixture.complete_review_checkpoint()
+        self.complete_review_checkpoint()
         args = Namespace(root=str(self.root), resume_choice='inspect')
         with mock.patch.object(STATE, 'git_head', return_value='new-head'):
             view = STATE.cmd_context(args)

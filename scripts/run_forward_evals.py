@@ -67,6 +67,7 @@ CONTRACT_INPUTS = (
     "references/操作示例.md",
     "scripts/run_forward_evals.py",
     "tests/test_forward_workflows.py",
+    "tests/state_fixtures.py",
     "tests/test_longtask_state.py",
     "tests/test_task_contract.py",
     "evals/forward_cases.json",

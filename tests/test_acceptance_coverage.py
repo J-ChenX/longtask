@@ -3,29 +3,20 @@ import json
 from pathlib import Path
 import subprocess
 import sys
-import unittest
 from unittest import mock
 from urllib.parse import quote
-import test_longtask_state as fixtures
+
+if __package__:
+    from .state_fixtures import StateTestCase
+else:
+    from state_fixtures import StateTestCase
+
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
 import acceptance_coverage as ac
 import required_inputs as ri
 
 
-class AcceptanceCoverageTests(unittest.TestCase):
-    setUp = fixtures.LongtaskStateTests.setUp
-    tearDown = fixtures.LongtaskStateTests.tearDown
-    run_cli = fixtures.LongtaskStateTests.run_cli
-    init = fixtures.LongtaskStateTests.init
-    mutation = fixtures.LongtaskStateTests.mutation
-    package = staticmethod(fixtures.LongtaskStateTests.package)
-
-    def write(self, path, text):
-        target = self.root / path
-        target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_text(text)
-        return target
-
+class AcceptanceCoverageTests(StateTestCase):
     def architecture(self, rows=None, chinese=False):
         self.write('docs/decisions/批准.md', '# Decision\n## Approval {#approval}\nUser accepted observable outcomes.\n## Exclusion {#exclusion}\nUser explicitly removed AC-2 from current scope.\n')
         header = '| 验收ID | 结果 | 批准来源 | 范围 | 排除来源 | 合同 |' if chinese else '| ID | Outcome | Approval | Scope | Exclusion | Contract |'

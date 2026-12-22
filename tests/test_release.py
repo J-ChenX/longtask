@@ -27,6 +27,17 @@ build_release = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(build_release)
 
 
+def write_sample_manifest(root: Path, *files: str, **overrides: object) -> None:
+    """Small source trees for path and I/O failures. Real archive tests use the project manifest."""
+    manifest = {
+        "schema_version": 1, "package": "sample", "version": "1.0.0", "archive_root": "sample",
+        "files": ["release-manifest.json", *files], "directories": [],
+        "exclude_paths": [], "exclude_names": [], "exclude_suffixes": [],
+        **overrides,
+    }
+    (root / "release-manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+
+
 class ReleaseArchiveTests(unittest.TestCase):
     @unittest.skipUnless(os.name == "nt", "requires native Windows ownership and ACLs")
     def test_extraction_modes_use_stable_user_acl(self) -> None:
@@ -170,12 +181,7 @@ class ReleaseArchiveTests(unittest.TestCase):
             nested = root / "payload" / "nested"
             nested.mkdir(parents=True)
             (nested / "required.txt").write_text("required")
-            manifest = {
-                "schema_version": 1, "package": "sample", "version": "1.0.0", "archive_root": "sample",
-                "files": ["release-manifest.json"], "directories": ["payload"],
-                "exclude_paths": [], "exclude_names": [], "exclude_suffixes": [],
-            }
-            (root / "release-manifest.json").write_text(json.dumps(manifest))
+            write_sample_manifest(root, directories=["payload"])
             archive = Path(temporary) / "release.zip"
             result = build_release.build(root, archive)
             original_listdir = build_release.fs.listdir
@@ -288,12 +294,8 @@ class ReleaseArchiveTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary) / "source"
             root.mkdir()
-            manifest = {
-                "schema_version": 1, "package": "sample", "version": "1.0.0", "archive_root": "sample",
-                "files": ["release-manifest.json"], "directories": ["docs", "payload"],
-                "exclude_paths": ["docs/tasks"], "exclude_names": [".longtask", "dist"], "exclude_suffixes": [],
-            }
-            (root / "release-manifest.json").write_text(json.dumps(manifest))
+            write_sample_manifest(root, directories=["docs", "payload"], exclude_paths=["docs/tasks"],
+                                  exclude_names=[".longtask", "dist"])
             (root / "docs").mkdir()
             (root / "docs/ARCHITECTURE.md").write_text("Current project content\n")
             (root / "payload").mkdir()
@@ -311,7 +313,10 @@ class ReleaseArchiveTests(unittest.TestCase):
             result = build_release.build(ROOT, archive_path)
             with zipfile.ZipFile(archive_path) as archive:
                 names = archive.namelist()
-            self.assertEqual(names, sorted(names))
+                plugin = json.loads(archive.read("longtask/.codex-plugin/plugin.json"))
+            self.assertEqual(names, sorted(set(names)))
+            self.assertEqual(result["file_count"], len(names) - 1)  # The integrity manifest is generated.
+            self.assertEqual(plugin["version"], build_release.load_manifest(ROOT)["version"])
             self.assertIn("longtask/release-integrity.json", names)
             self.assertIn("longtask/release-manifest.json", names)
             self.assertIn("longtask/.codex-plugin/plugin.json", names)
@@ -330,12 +335,8 @@ class ReleaseArchiveTests(unittest.TestCase):
                 self.assertNotIn(f"longtask/{relative}", names)
             for relative in ("evals/invocation_cases.json", "evals/forward_cases.json",
                              "references/评测协议.md", "scripts/run_skill_evals.py",
-                             "scripts/run_forward_evals.py", "tests/test_validator.py"):
+                             "scripts/run_forward_evals.py", "tests/state_fixtures.py", "tests/test_validator.py"):
                 self.assertIn(f"longtask/{relative}", names)
-            self.assertGreater(result["file_count"], 20)
-            with zipfile.ZipFile(archive_path) as archive:
-                plugin = json.loads(archive.read("longtask/.codex-plugin/plugin.json"))
-            self.assertEqual(plugin["version"], "5.0.3")
 
     def test_detached_verify_and_extract_require_a_valid_trusted_digest(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
@@ -364,13 +365,7 @@ class ReleaseArchiveTests(unittest.TestCase):
             payload = root / "payload.bin"
             with payload.open("wb") as stream:
                 stream.truncate(build_release.MAX_MEMBER_BYTES + 1)
-            manifest = {
-                "schema_version": 1, "package": "sample", "version": "1.0.0",
-                "archive_root": "sample", "files": ["release-manifest.json", "payload.bin"],
-                "directories": [], "exclude_paths": [], "exclude_names": ["__pycache__"],
-                "exclude_suffixes": [".pyc"],
-            }
-            (root / "release-manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+            write_sample_manifest(root, "payload.bin")
             with self.assertRaisesRegex(build_release.ReleaseError, "per-file size limit"):
                 build_release.build(root, base / "release.zip")
 
@@ -412,18 +407,7 @@ class ReleaseArchiveTests(unittest.TestCase):
             outside.mkdir()
             (outside / "payload.txt").write_text("secret", encoding="utf-8")
             (root / "alias").symlink_to(outside, target_is_directory=True)
-            manifest = {
-                "schema_version": 1,
-                "package": "sample",
-                "version": "1.0.0",
-                "archive_root": "sample",
-                "files": ["release-manifest.json", "alias/payload.txt"],
-                "directories": [],
-                "exclude_paths": [],
-                "exclude_names": ["__pycache__"],
-                "exclude_suffixes": [".pyc"],
-            }
-            (root / "release-manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+            write_sample_manifest(root, "alias/payload.txt")
             with self.assertRaisesRegex(build_release.ReleaseError, "unsafe ancestor"):
                 build_release.build(root, base / "release.zip")
 
@@ -435,18 +419,7 @@ class ReleaseArchiveTests(unittest.TestCase):
             payload = root / "payload.txt"
             payload.write_text("payload", encoding="utf-8")
             os.link(payload, base / "alias.txt")
-            manifest = {
-                "schema_version": 1,
-                "package": "sample",
-                "version": "1.0.0",
-                "archive_root": "sample",
-                "files": ["release-manifest.json", "payload.txt"],
-                "directories": [],
-                "exclude_paths": [],
-                "exclude_names": ["__pycache__"],
-                "exclude_suffixes": [".pyc"],
-            }
-            (root / "release-manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+            write_sample_manifest(root, "payload.txt")
             with self.assertRaisesRegex(build_release.ReleaseError, "exactly one hard link"):
                 build_release.build(root, base / "release.zip")
 
@@ -470,18 +443,7 @@ class ReleaseArchiveTests(unittest.TestCase):
             root = base / "root"
             root.mkdir()
             os.mkfifo(root / "payload.pipe")
-            manifest = {
-                "schema_version": 1,
-                "package": "sample",
-                "version": "1.0.0",
-                "archive_root": "sample",
-                "files": ["release-manifest.json", "payload.pipe"],
-                "directories": [],
-                "exclude_paths": [],
-                "exclude_names": ["__pycache__"],
-                "exclude_suffixes": [".pyc"],
-            }
-            (root / "release-manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+            write_sample_manifest(root, "payload.pipe")
             result = subprocess.run(
                 [
                     sys.executable,
@@ -500,45 +462,17 @@ class ReleaseArchiveTests(unittest.TestCase):
             self.assertEqual(result.returncode, 1)
             self.assertIn("regular file", result.stderr)
 
-    def test_archive_root_must_be_one_safe_path_component(self) -> None:
-        with tempfile.TemporaryDirectory() as temporary:
-            base = Path(temporary)
-            root = base / "root"
-            root.mkdir()
-            manifest = {
-                "schema_version": 1,
-                "package": "../escape",
-                "version": "1.0.0",
-                "archive_root": "../escape",
-                "files": ["release-manifest.json"],
-                "directories": [],
-                "exclude_paths": [],
-                "exclude_names": ["__pycache__"],
-                "exclude_suffixes": [".pyc"],
-            }
-            (root / "release-manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
-            with self.assertRaisesRegex(build_release.ReleaseError, "archive_root"):
-                build_release.build(root, base / "release.zip")
-
-    def test_dot_release_path_is_rejected_without_index_error(self) -> None:
-        with tempfile.TemporaryDirectory() as temporary:
-            base = Path(temporary)
-            root = base / "root"
-            root.mkdir()
-            manifest = {
-                "schema_version": 1,
-                "package": "sample",
-                "version": "1.0.0",
-                "archive_root": "sample",
-                "files": ["release-manifest.json"],
-                "directories": ["."],
-                "exclude_paths": [],
-                "exclude_names": ["__pycache__"],
-                "exclude_suffixes": [".pyc"],
-            }
-            (root / "release-manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
-            with self.assertRaisesRegex(build_release.ReleaseError, "unsafe or non-canonical"):
-                build_release.build(root, base / "release.zip")
+    def test_build_rejects_unsafe_manifest_paths(self) -> None:
+        for fields, reason in (
+            ({"package": "../escape", "archive_root": "../escape"}, "archive_root"),
+            ({"directories": ["."]}, "unsafe or non-canonical"),
+        ):
+            with self.subTest(fields=fields), tempfile.TemporaryDirectory() as temporary:
+                root = Path(temporary) / "root"
+                root.mkdir()
+                write_sample_manifest(root, **fields)
+                with self.assertRaisesRegex(build_release.ReleaseError, reason):
+                    build_release.build(root, Path(temporary) / "release.zip")
 
     def test_archive_is_parsed_from_the_exact_bytes_that_were_hashed(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
@@ -611,12 +545,7 @@ class ReleaseArchiveTests(unittest.TestCase):
             with tempfile.TemporaryDirectory() as temporary:
                 root = Path(temporary) / "source"
                 root.mkdir()
-                manifest = {
-                    "schema_version": 1, "package": "sample", "version": "1.0.0", "archive_root": "sample",
-                    "files": ["release-manifest.json", *paths], "directories": [],
-                    "exclude_paths": [], "exclude_names": [], "exclude_suffixes": [],
-                }
-                (root / "release-manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+                write_sample_manifest(root, *paths)
                 with self.subTest(paths=paths), self.assertRaisesRegex(build_release.ReleaseError, "collision|conflict"):
                     build_release.build(root, Path(temporary) / "release.zip")
 

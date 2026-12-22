@@ -5,11 +5,14 @@ import importlib.util
 import json
 import os
 from pathlib import Path
-import subprocess
 import sys
-import tempfile
 import unittest
 from unittest import mock
+
+if __package__:
+    from .windows_fixtures import WindowsTestCase
+else:
+    from windows_fixtures import WindowsTestCase
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
@@ -19,13 +22,10 @@ SPEC.loader.exec_module(release)
 
 
 @unittest.skipUnless(os.name == "nt", "requires native Windows release consumers")
-class WindowsReleaseTests(unittest.TestCase):
+class WindowsReleaseTests(WindowsTestCase):
     def setUp(self):
-        temporary = tempfile.TemporaryDirectory(prefix="longtask-release-native-")
-        self.addCleanup(temporary.cleanup)
-        self.base = Path(temporary.name)
-        self.source = self.base / "source"
-        self.source.mkdir()
+        super().setUp()
+        self.source = self.root
         (self.source / "payload").mkdir()
         self.data = bytes(range(256)) * 8192
         (self.source / "payload/文件.bin").write_bytes(self.data)
@@ -39,11 +39,6 @@ class WindowsReleaseTests(unittest.TestCase):
 
     def save_manifest(self):
         (self.source / "release-manifest.json").write_text(json.dumps(self.manifest), encoding="utf-8")
-
-    def junction(self, link, target):
-        result = subprocess.run(["cmd", "/d", "/c", "mklink", "/J", str(link), str(target)], capture_output=True)
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.addCleanup(lambda: os.rmdir(link) if link.exists() else None)
 
     def build(self):
         return release.build(self.source, self.archive)
