@@ -1,10 +1,10 @@
 ---
 name: longtask
-description: 跨会话接续编码任务、管理独立交付与核验总目标。普通问答、小改动和单次审查无需启用。
+description: 编排跨会话任务与分包交付，核验总目标、已有检查点或跨包证据。普通问答、小改动和仅针对局部代码的审查无需启用。
 license: MIT
 compatibility: Designed for Codex. Requires Python 3.14+; install the complete longtask plugin.
 metadata:
-  version: "5.0.3"
+  version: "5.1.0"
 ---
 
 # 长任务编排
@@ -27,9 +27,9 @@ metadata:
 |---|---|
 | 从零建立当前交付对象的设计与验收 | [setup](references/新建项目.md) |
 | 既有实现缺少可靠目标或合同，妨碍继续 | [retrofit](references/既有项目接入.md) |
-| 沿合同实施、修复、验证或恢复断点 | [continue](references/任务续接.md) |
-| 改变已经确立的架构、接口、业务规则或工作流 | [modify](references/架构变更.md) |
-| 对照当前约定核验指定成果，默认只读 | [review](references/任务审查.md) |
+| 沿合同实施、修复、验证、恢复断点，或仅调整本轮交付范围 | [continue](references/任务续接.md) |
+| 改变已确立的架构、接口、业务规则或项目工作流 | [modify](references/架构变更.md) |
+| 按当前约定核验任务成果、检查点或跨包证据，默认只读 | [review](references/任务审查.md) |
 
 ## 事实与授权
 

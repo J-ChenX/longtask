@@ -1,10 +1,10 @@
 ---
 name: longtask
-description: 跨会话接续编码任务、管理独立交付与核验总目标。普通问答、小改动和单次审查无需启用。
+description: 编排跨会话任务与分包交付，核验总目标、已有检查点或跨包证据。普通问答、小改动和仅针对局部代码的审查无需启用。
 license: MIT
 compatibility: Designed for Codex. Requires Python 3.14+; install the complete longtask plugin.
 metadata:
-  version: "5.0.3"
+  version: "5.1.0"
 ---
 
 # Longtask 入口

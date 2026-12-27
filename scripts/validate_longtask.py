@@ -20,7 +20,7 @@ from pathlib import Path
 from urllib.parse import unquote
 
 ROOT = Path(__file__).resolve().parents[1]
-SKILL_VERSION = "5.0.3"
+SKILL_VERSION = "5.1.0"
 SKILL_NAMES = ("longtask",)
 MODE_REFERENCES = (
     "references/新建项目.md", "references/既有项目接入.md", "references/任务续接.md",
@@ -1206,6 +1206,9 @@ def check_disclosure_graph(errors: list[str]) -> None:
 
 
 def check_discovery_surface(errors: list[str]) -> None:
+    root, entry = ROOT / "SKILL.md", ROOT / "skills/longtask/SKILL.md"
+    if root.is_file() and entry.is_file() and frontmatter(root).get("description") != frontmatter(entry).get("description"):
+        fail(errors, "longtask discovery and root descriptions disagree")
     discovered = {path.relative_to(ROOT / "skills").as_posix()
                   for path in (ROOT / "skills").rglob("SKILL.md")}
     expected = {f"{name}/SKILL.md" for name in SKILL_NAMES}

@@ -7,12 +7,12 @@
 [![Python 3.14+](https://img.shields.io/badge/Python-3.14%2B-3776AB.svg)](https://www.python.org/downloads/)
 [![Agent Skills](https://img.shields.io/badge/Agent%20Skills-compatible-475569.svg)](https://agentskills.io/specification)
 
-longtask 是面向个人 Codex 用户的插件，需要 **Python 3.14+**。当编码任务需要跨天继续、分工实施或独立验收时，在对话中用 `$longtask` 说清目标和限制。普通问答和小改动沿用当前对话。
+longtask 是面向个人 Codex 用户的插件，需要 **Python 3.14+**。当编码任务需要跨天继续、分工实施或独立验收时，在对话中用 `$longtask` 说清目标和限制。只看局部改动通常无需启用。即使只读一次，核验已有检查点或跨包证据仍用审查模式。
 
 [快速开始](#快速开始) · [安装](#安装完整插件) · [5.0.0 更新](#500-更新) · [进度与恢复](#进度与恢复) · [会话接续](#会话接续) · [多对话协作](#多对话协作系统) · [文档导航](#文档导航)
 
 > [!IMPORTANT]
-> **从 4.x 升级前，请先检查每个工作区的未完成任务。** 5.x 无法恢复 4.x 检查点。请用原版本完成旧任务，或在明确决定放弃后按原版本支持的方式退役。旧任务还在运行时，可在隔离工作区试用 5.0.3。详见[升级与回退](#兼容性与验证边界)。
+> **从 4.x 升级前，请先检查每个工作区的未完成任务。** 5.x 无法恢复 4.x 检查点。请用原版本完成旧任务，或在明确决定放弃后按原版本支持的方式退役。旧任务还在运行时，可在隔离工作区试用 5.1.0。详见[升级与回退](#兼容性与验证边界)。
 
 ## 快速开始
 
@@ -47,8 +47,8 @@ python3 scripts/demo_workflow.py --scenario single
 1. 从 [GitHub Releases](https://github.com/J-ChenX/longtask/releases) 获取对应版本的 ZIP 和校验文件，按[归档验证与提取步骤](references/发布与恢复.md#发布闭包)核对可信 SHA-256。也可以在刚才克隆的仓库根目录自行构建并验证。
 
    ```bash
-   python3 scripts/build_release.py build --root . --output dist/longtask-5.0.3.zip
-   python3 scripts/build_release.py verify --root . --archive dist/longtask-5.0.3.zip
+   python3 scripts/build_release.py build --root . --output dist/longtask-5.1.0.zip
+   python3 scripts/build_release.py verify --root . --archive dist/longtask-5.1.0.zip
    ```
 
 2. 按[安装指南](references/发布与恢复.md#个人-codex-安装)把验证并提取后的完整目录放到 `~/plugins/longtask`，再将 [longtask 条目](references/personal-marketplace.json) 合入个人插件市场。首次安装执行以下命令，升级时按指南清理旧缓存。

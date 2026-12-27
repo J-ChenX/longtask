@@ -1,6 +1,6 @@
 interface:
   display_name: "Longtask"
-  short_description: "跨会话恢复编码任务，跟进用户决定、剩余验收与独立交付"
+  short_description: "编排跨会话编码任务，核验已有检查点、跨包交付和总目标"
   default_prompt: "用 $longtask 继续这项编码任务，核对最新要求和剩余验收，按需保存断点。"
 
 policy:

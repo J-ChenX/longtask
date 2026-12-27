@@ -534,6 +534,22 @@ class ValidatorTests(unittest.TestCase):
                         else:
                             self.assertEqual(errors.getvalue(), "")
 
+    def test_discovery_rejects_description_drift(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(VALIDATOR, "ROOT", Path(tmp)):
+            root = Path(tmp)
+            entry = root / "skills/longtask"
+            (entry / "agents").mkdir(parents=True)
+            (entry / "agents/openai.yaml").write_text("interface:\n")
+            (root / "SKILL.md").write_text("---\ndescription: Review saved evidence\n---\n")
+            (entry / "SKILL.md").write_text("---\ndescription: Skip all reviews\n---\n")
+            errors = []
+            VALIDATOR.check_discovery_surface(errors)
+            self.assertTrue(any("descriptions disagree" in e for e in errors))
+            (entry / "SKILL.md").write_bytes((root / "SKILL.md").read_bytes())
+            errors = []
+            VALIDATOR.check_discovery_surface(errors)
+            self.assertEqual(errors, [])
+
     def test_discovery_rejects_extra_skills_and_orphan_interfaces(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
